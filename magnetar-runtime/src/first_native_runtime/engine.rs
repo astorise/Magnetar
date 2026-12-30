@@ -64,6 +64,38 @@ pub(super) struct E2eRuntimeModelExecutionEngine {
     pub(super) kv_pool: KvStorePool,
 }
 
+/// What a step of `request` ran, after `decode_step` generated tokens, for
+/// the check made before its token is selected. `checked`: whether the Model
+/// Instance was found ready and the graph valid for this very step.
+pub(super) fn step_evidence(
+    dispatch: &KernelDispatchResult,
+    checked: [bool; 2],
+    request: &GenerationRequest,
+    decode_step: usize,
+    model_input_token_count: usize,
+    absolute_position: usize,
+    cache: &KvCacheId,
+) -> RuntimeGenerationExecutionEvidence {
+    let [model_instance_ready, graph_validated] = checked;
+    let mut evidence = RuntimeGenerationExecutionEvidence::from_dispatch_result(
+        dispatch,
+        model_instance_ready,
+        graph_validated,
+    )
+    .with_context(format!("request={}", request.request_id))
+    .with_context(format!("decode_step={decode_step}"))
+    .with_context(format!("model_input_tokens={model_input_token_count}"))
+    .with_context(format!("kv_cache={cache}"))
+    .with_context(format!("absolute_position={absolute_position}"));
+    if let GenerationModelReference::ModelInstance(instance) = &request.model {
+        evidence = evidence.with_context(format!("model_instance={instance}"));
+    }
+    if let Some(session) = &request.session {
+        evidence = evidence.with_context(format!("session={session}"));
+    }
+    evidence
+}
+
 impl E2eRuntimeModelExecutionEngine {
     #[allow(clippy::too_many_arguments)]
     fn execute_step_with_kv_state(
@@ -539,22 +571,15 @@ impl E2eRuntimeModelExecutionEngine {
             .phase_ledger_mut()
             .record(store_clock, StepPhase::KvStateStore);
         let evidence_clock = runtime.phase_ledger().clock();
-        let mut evidence = RuntimeGenerationExecutionEvidence::from_dispatch_result(
+        let evidence = step_evidence(
             &dispatch_result,
-            model_instance_ready,
-            graph_validated,
-        )
-        .with_context(format!("request={}", request.request_id))
-        .with_context(format!("decode_step={}", generated_tokens.len()))
-        .with_context(format!("model_input_tokens={model_input_token_count}"))
-        .with_context(format!("kv_cache={}", kv_state.cache))
-        .with_context(format!("absolute_position={absolute_position}"));
-        if let GenerationModelReference::ModelInstance(instance) = &request.model {
-            evidence = evidence.with_context(format!("model_instance={instance}"));
-        }
-        if let Some(session) = &request.session {
-            evidence = evidence.with_context(format!("session={session}"));
-        }
+            [model_instance_ready, graph_validated],
+            request,
+            generated_tokens.len(),
+            model_input_token_count,
+            absolute_position,
+            &kv_state.cache,
+        );
         runtime
             .phase_ledger_mut()
             .record(evidence_clock, StepPhase::EvidenceBuild);

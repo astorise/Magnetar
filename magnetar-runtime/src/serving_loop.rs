@@ -311,6 +311,10 @@ pub enum StepOutcome {
     /// KV commitment under the same rules as [`ContinuousServingLoop::cancel`].
     /// Like a failure, it is accepted whether or not the step expected a token.
     Cancel(CancelReason),
+    /// A prefill the executor could not run for lack of memory while other
+    /// sessions hold some. Nothing of the session is kept: it goes back to
+    /// waiting, at the head of its class, until another session has ended.
+    Defer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -389,9 +393,14 @@ impl Error for ServingError {}
 struct Session {
     request: ServingRequest,
     phase: SessionPhase,
+    /// Prompt tokens bound from a shared prefix, which no step computes.
+    prefilled: usize,
     processed: usize,
     generated: usize,
     holds_commit: bool,
+    /// Sent back to waiting by [`StepOutcome::Defer`]; no session has ended
+    /// since.
+    deferred: bool,
     last_scheduled: u64,
     stalled_ticks: u64,
     stream: VecDeque<StreamToken>,
@@ -546,9 +555,11 @@ impl ContinuousServingLoop {
             Session {
                 request,
                 phase: SessionPhase::Waiting,
+                prefilled: 0,
                 processed: 0,
                 generated: 0,
                 holds_commit: false,
+                deferred: false,
                 last_scheduled: 0,
                 stalled_ticks: 0,
                 stream: VecDeque::new(),
@@ -583,6 +594,7 @@ impl ContinuousServingLoop {
         }
         self.submit(request)?;
         if let Some(session) = self.sessions.get_mut(&request.id) {
+            session.prefilled = prefilled;
             session.processed = prefilled;
         }
         Ok(())
@@ -601,6 +613,20 @@ impl ContinuousServingLoop {
             },
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Forgets a finished session: its stream, outcome and metrics. A loop
+    /// that serves sessions as they arrive calls it, or it grows with every
+    /// session it ever served. `false` when the session is unknown, still
+    /// running, or part of a step in flight; it is then kept.
+    pub fn forget(&mut self, id: ServingSessionId) -> bool {
+        let forgettable = self.phase(id) == Some(SessionPhase::Finished) && !self.is_in_flight(&id);
+        forgettable && self.sessions.remove(&id).is_some()
     }
 
     /// Removes up to `max` queued tokens for a consumer.
@@ -745,6 +771,9 @@ impl ContinuousServingLoop {
                 {
                     return Err(ServingError::UnexpectedStepOutcome(*id));
                 }
+                Some(StepOutcome::Defer) if session.phase != SessionPhase::Prefill => {
+                    return Err(ServingError::UnexpectedStepOutcome(*id));
+                }
                 Some(StepOutcome::Token(_) | StepOutcome::StopAfter(_))
                     if session.stream.len() >= self.policy.stream_capacity =>
                 {
@@ -755,8 +784,17 @@ impl ContinuousServingLoop {
         }
 
         self.in_flight.pop_front();
+        // First, so that a session ending in this very step ends the wait.
         for (id, _) in &expectations {
-            if self.sessions[id].phase == SessionPhase::Finished {
+            if outcomes.get(id) == Some(&StepOutcome::Defer) {
+                self.defer(*id);
+            }
+        }
+        for (id, _) in &expectations {
+            if matches!(
+                self.sessions[id].phase,
+                SessionPhase::Finished | SessionPhase::Waiting
+            ) {
                 continue;
             }
             let outcome = outcomes.get(id).cloned();
@@ -819,7 +857,23 @@ impl ContinuousServingLoop {
             Some(StepOutcome::Cancel(reason)) => {
                 self.finish_session(id, SessionOutcome::Cancelled { reason });
             }
-            None => {}
+            Some(StepOutcome::Defer) | None => {}
+        }
+    }
+
+    /// Sends a prefilling session back to waiting, with nothing processed.
+    fn defer(&mut self, id: ServingSessionId) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if session.phase != SessionPhase::Prefill {
+            return;
+        }
+        session.phase = SessionPhase::Waiting;
+        session.processed = session.prefilled;
+        session.deferred = true;
+        if std::mem::take(&mut session.holds_commit) {
+            self.committed_kv_tokens -= session.commit_tokens();
         }
     }
 
@@ -863,7 +917,7 @@ impl ContinuousServingLoop {
             Some(StepOutcome::Cancel(reason)) => {
                 self.finish_session(id, SessionOutcome::Cancelled { reason });
             }
-            None => {}
+            Some(StepOutcome::Defer) | None => {}
         }
     }
 
@@ -900,6 +954,9 @@ impl ContinuousServingLoop {
         session.phase = SessionPhase::Finished;
         session.outcome = Some(outcome);
         session.metrics.finished_at = Some(now);
+        for session in self.sessions.values_mut() {
+            session.deferred = false;
+        }
         self.release_retired();
     }
 
@@ -984,7 +1041,11 @@ impl ContinuousServingLoop {
         let now = self.now;
         for id in waiting.into_iter().take(free_slots) {
             let commit = self.sessions[&id].commit_tokens();
-            if self.committed_kv_tokens + commit > self.policy.kv_capacity_tokens {
+            let held = self.committed_kv_tokens;
+            // A deferred session waits only while another holds memory.
+            if (self.sessions[&id].deferred && held > 0)
+                || held + commit > self.policy.kv_capacity_tokens
+            {
                 break;
             }
             let session = self.sessions.get_mut(&id).expect("waiting session exists");

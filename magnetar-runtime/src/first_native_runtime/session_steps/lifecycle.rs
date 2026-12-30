@@ -24,7 +24,7 @@ impl ProductionLoadedModel {
         max_new_tokens: usize,
         scope: Option<&str>,
     ) -> Result<FirstNativeStepSession, InferenceApiError> {
-        let prepared = self.prepare_generation(
+        self.begin_request_session(
             ProductionGenerationRequest {
                 prompt,
                 parameters: GenerationParameters::greedy(),
@@ -32,8 +32,19 @@ impl ProductionLoadedModel {
                 max_new_tokens: Some(max_new_tokens),
                 max_generation_millis: None,
             },
-            None,
-        )?;
+            scope,
+        )
+    }
+
+    /// Begins the step session of `request`, prepared as the generation loop
+    /// prepares it: its tokens are selected and stopped under its own
+    /// parameters. The caller keeps `max_generation_millis`; no step reads it.
+    pub(super) fn begin_request_session(
+        &mut self,
+        request: ProductionGenerationRequest,
+        scope: Option<&str>,
+    ) -> Result<FirstNativeStepSession, InferenceApiError> {
+        let prepared = self.prepare_generation(request, None)?;
         let sequence = STEP_SESSION_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut request = prepared.generation_request;
         request.request_id = GenerationRequestId::new(format!("step-session-{sequence}"))?;
@@ -61,12 +72,8 @@ impl ProductionLoadedModel {
         session: &mut FirstNativeStepSession,
     ) -> Result<Vec<f32>, InferenceApiError> {
         require_phase(session, &[FirstNativeStepPhase::Open], "prefill")?;
-        let step = self.run_step(session, StepKind::Prefill, false)?;
-        Ok(park_step(
-            session,
-            step,
-            FirstNativeStepPhase::PrefillPending,
-        ))
+        self.run_whole_step(session, None)
+            .map(|step| step.logits.clone())
     }
 
     /// Decode step: feeds the last committed token and returns the logits of
@@ -76,12 +83,22 @@ impl ProductionLoadedModel {
         session: &mut FirstNativeStepSession,
     ) -> Result<Vec<f32>, InferenceApiError> {
         require_phase(session, &[FirstNativeStepPhase::Committed], "decode")?;
-        let step = self.run_step(session, StepKind::Decode, true)?;
-        Ok(park_step(
-            session,
-            step,
-            FirstNativeStepPhase::DecodePending,
-        ))
+        self.run_whole_step(session, None)
+            .map(|step| step.logits.clone())
+    }
+
+    /// Runs the step an open or committed session is due, its whole prefill or
+    /// its next decode step, and selects its token with `selector`, as the
+    /// generation loop does: on the Device when the request allows it. The
+    /// token then waits for its commit.
+    pub(super) fn step_select(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        selector: &mut StepSelector,
+    ) -> Result<SelectedToken, InferenceApiError> {
+        let for_device = selector.for_device(&session.request, &session.committed);
+        self.run_whole_step(session, for_device.as_ref())?;
+        session.select_pending(selector, for_device)
     }
 
     /// Commits `token` as the outcome of the pending prefill or decode step.
@@ -169,14 +186,23 @@ impl ProductionLoadedModel {
             })
     }
 
-    /// Runs one prefill or decode step against the session's plan for it,
-    /// bracketed in the phase ledger like the generation loop's steps.
-    pub(super) fn run_step(
+    /// Runs the whole prefill of an open session, or the next decode step of a
+    /// committed one, against its plan for it, bracketed in the phase ledger
+    /// like the generation loop's steps. The step is kept until its token
+    /// commits. With `selecting`, the engine may return the Device's selection
+    /// instead of the logits.
+    fn run_whole_step<'s>(
         &mut self,
-        session: &mut FirstNativeStepSession,
-        kind: StepKind,
-        decode: bool,
-    ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
+        session: &'s mut FirstNativeStepSession,
+        selecting: Option<&SamplingRequest>,
+    ) -> Result<&'s RuntimeModelExecutionStep, InferenceApiError> {
+        let decode = session.phase == FirstNativeStepPhase::Committed;
+        let (kind, next) = if decode {
+            (StepKind::Decode, FirstNativeStepPhase::DecodePending)
+        } else {
+            require_phase(session, &[FirstNativeStepPhase::Open], "prefill")?;
+            (StepKind::Prefill, FirstNativeStepPhase::PrefillPending)
+        };
         self.refuse_revoked(session)?;
         let engine = self.step_engine()?;
         if decode {
@@ -190,23 +216,27 @@ impl ProductionLoadedModel {
             )?;
         }
         self.runtime.phase_ledger_mut().begin_step(kind);
-        let result = if decode {
-            engine.execute_generation_step(
-                &mut self.runtime,
-                &session.request,
-                &session.committed,
-                Some(&mut session.plans.decode),
-            )
+        let (generated, plan): (&[TokenId], _) = if decode {
+            (&session.committed, &mut session.plans.decode)
         } else {
-            engine.execute_generation_step(
-                &mut self.runtime,
-                &session.request,
-                &[],
-                Some(&mut session.plans.prefill),
-            )
+            (&[], &mut session.plans.prefill)
+        };
+        let (runtime, request) = (&mut self.runtime, &session.request);
+        let result = match selecting {
+            Some(sampling) => engine.execute_generation_step_selecting(
+                runtime,
+                request,
+                generated,
+                Some(plan),
+                sampling,
+            ),
+            None => engine.execute_generation_step(runtime, request, generated, Some(plan)),
         };
         self.runtime.phase_ledger_mut().end_step();
-        result
+        let step = result?;
+        count_pinned_dispatches(session, &step.node_events);
+        session.phase = next;
+        Ok(session.pending.insert(step))
     }
 
     /// Called before a step of `session` runs. If a kernel of its pins was

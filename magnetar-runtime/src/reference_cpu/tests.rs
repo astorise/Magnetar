@@ -1614,6 +1614,202 @@ fn reference_cpu_executes_matmul_invocation_end_to_end() {
     assert_eq!(output.data, vec![19.0, 22.0, 43.0, 50.0]);
 }
 
+/// One `attention-by-row` or `rope-by-row` invocation over `inputs`, each a
+/// tensor written under its name.
+fn run_by_row(
+    executor: &ReferenceCpuExecutor,
+    name: &str,
+    inputs: &[(&str, &HostTensor)],
+    output: &[u64],
+    attributes: &[(&str, OperatorAttributeValue)],
+) -> Result<HostTensor, KernelError> {
+    let advertisements = ReferenceCpuProvider::new().kernel_advertisements();
+    let advertisement = reference_cpu_kernel_by_name(&advertisements, name);
+    let catalog = initial_operator_catalog();
+    let operator = catalog.get(&advertisement.implemented_operator).unwrap();
+    let (output_id, output) = reference_cpu_resource("by-row-output", output);
+    let mut invocation = KernelInvocation::new(
+        KernelInvocationId::new("by-row"),
+        advertisement.implemented_operator.clone(),
+        advertisement.id.clone(),
+        ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        ResourceAffinity::new(FallbackClass::Transparent),
+    )
+    .with_output(output)
+    .with_attributes(
+        attributes
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect(),
+    );
+    for (id, tensor) in inputs {
+        let (id, resource) = reference_cpu_resource(id, tensor.shape.clone());
+        if executor.read_tensor(&id).is_none() {
+            executor.write_tensor(id, (*tensor).clone());
+        }
+        invocation = invocation.with_input(resource);
+    }
+    if advertisement.workspace.required {
+        let mut memory = MemoryManager::default();
+        let workspace = executor.allocate_workspace(&mut memory, 4096).unwrap();
+        invocation = invocation.with_workspace(workspace);
+    }
+    let result = executor.execute_invocation(advertisement, operator, &invocation);
+    match result.error {
+        Some(error) => Err(error),
+        None => Ok(executor.read_tensor(&output_id).unwrap()),
+    }
+}
+
+fn varied(shape: [u64; 2], seed: u64) -> HostTensor {
+    let data: Vec<f32> = (0..shape[0] * shape[1])
+        .map(|index| ((index * 37 + seed * 101) % 89) as f32 / 23.0 - 1.7)
+        .collect();
+    HostTensor::new(shape, data).unwrap()
+}
+
+/// Each row turns exactly as the one row of its own session does.
+#[test]
+fn rope_by_row_turns_each_row_at_its_position() {
+    let executor = ReferenceCpuProvider::new().executor();
+    let input = varied([3, 8], 1);
+    let positions = HostTensor::new([3], vec![5.0, 0.0, 1023.0]).unwrap();
+    let attributes = [
+        ("dimension", OperatorAttributeValue::Integer(4)),
+        ("base", OperatorAttributeValue::Float(10_000.0)),
+        ("scale", OperatorAttributeValue::Float(1.0)),
+        ("head_count", OperatorAttributeValue::Integer(2)),
+    ];
+    let turned = run_by_row(
+        &executor,
+        "rope-by-row",
+        &[("rope-rows", &input), ("rope-at", &positions)],
+        &[3, 8],
+        &attributes,
+    )
+    .unwrap();
+    for (row, position) in [5, 0, 1023].into_iter().enumerate() {
+        let alone = HostTensor::new([1, 8], input.data[row * 8..][..8].to_vec()).unwrap();
+        let expected = rope(&alone, 10_000.0, 1.0, 4, position, 2).unwrap();
+        assert_eq!(turned.data[row * 8..][..8], expected.data, "row {row}");
+    }
+    let short = HostTensor::new([2], vec![5.0, 0.0]).unwrap();
+    assert!(
+        run_by_row(
+            &executor,
+            "rope-by-row",
+            &[("rope-rows", &input), ("rope-short", &short)],
+            &[3, 8],
+            &attributes,
+        )
+        .is_err()
+    );
+}
+
+/// Each row is written after those its session holds, in place, and attends
+/// to them alone: the answer is that session's own attention.
+#[test]
+fn attention_by_row_writes_and_reads_each_sessions_own_stores() {
+    let executor = ReferenceCpuProvider::new().executor();
+    let (q, k, v) = (varied([2, 8], 1), varied([2, 4], 2), varied([2, 4], 3));
+    let held = [3_u64, 1];
+    let rows = HostTensor::new([2], held.map(|held| held as f32).to_vec()).unwrap();
+    let stores = [
+        ("k0", varied([5, 4], 4)),
+        ("v0", varied([5, 4], 5)),
+        ("k1", varied([2, 4], 6)),
+        ("v1", varied([2, 4], 7)),
+    ];
+    let inputs: Vec<(&str, &HostTensor)> = [("q", &q), ("k", &k), ("v", &v), ("rows", &rows)]
+        .into_iter()
+        .chain(stores.iter().map(|(id, store)| (*id, store)))
+        .collect();
+    for (window, scale) in [(None, None), (Some(2), Some(0.25))] {
+        for (id, store) in &stores {
+            executor.write_tensor(TensorResourceId::new(*id), store.clone());
+        }
+        let mut attributes = vec![
+            ("head_count", OperatorAttributeValue::Integer(2)),
+            ("kv_head_count", OperatorAttributeValue::Integer(1)),
+            ("head_dimension", OperatorAttributeValue::Integer(4)),
+        ];
+        if let Some(window) = window {
+            attributes.push((
+                "window_size",
+                OperatorAttributeValue::Integer(window as i64),
+            ));
+        }
+        if let Some(scale) = scale {
+            attributes.push(("scale", OperatorAttributeValue::Float(scale)));
+        }
+        let attended =
+            run_by_row(&executor, "attention-by-row", &inputs, &[2, 8], &attributes).unwrap();
+        for row in 0..2 {
+            let mut history = Vec::new();
+            for (store, rows) in stores[2 * row..][..2].iter().zip([&k, &v]) {
+                let mut expected = store.1.clone();
+                let at = held[row] as usize * 4;
+                expected.data[at..at + 4].copy_from_slice(&rows.data[row * 4..][..4]);
+                let written = executor
+                    .read_tensor(&TensorResourceId::new(store.0))
+                    .unwrap();
+                assert_eq!(written, expected, "'{}'", store.0);
+                let end = at + 4;
+                history.push(
+                    HostTensor::new([held[row] + 1, 4], expected.data[..end].to_vec()).unwrap(),
+                );
+            }
+            let query = HostTensor::new([1, 8], q.data[row * 8..][..8].to_vec()).unwrap();
+            let expected = attention_scaled(
+                &query,
+                &history[0],
+                &history[1],
+                2,
+                4,
+                Some(1),
+                window,
+                true,
+                scale.map(|scale| scale as f32),
+            )
+            .unwrap();
+            assert_eq!(attended.data[row * 8..][..8], expected.data, "row {row}");
+        }
+    }
+}
+
+/// A row that cannot be written stops the invocation before any store
+/// changes.
+#[test]
+fn attention_by_row_refuses_before_it_writes() {
+    let (q, k, v) = (varied([2, 8], 1), varied([2, 4], 2), varied([2, 4], 3));
+    let attributes = [
+        ("head_count", OperatorAttributeValue::Integer(2)),
+        ("kv_head_count", OperatorAttributeValue::Integer(1)),
+        ("head_dimension", OperatorAttributeValue::Integer(4)),
+    ];
+    let store = |seed: u64| varied([3, 4], seed);
+    let stores = [store(4), store(5), store(6), store(7)];
+    let refused = |rows: [f32; 2], names: [&str; 4], reason: &str| {
+        let executor = ReferenceCpuProvider::new().executor();
+        let rows = HostTensor::new([2], rows.to_vec()).unwrap();
+        let inputs: Vec<(&str, &HostTensor)> = [("q", &q), ("k", &k), ("v", &v), ("rows", &rows)]
+            .into_iter()
+            .chain(names.into_iter().zip(&stores))
+            .collect();
+        let result = run_by_row(&executor, "attention-by-row", &inputs, &[2, 8], &attributes);
+        let error = format!("{:?}", result.expect_err(reason));
+        assert!(error.contains(reason), "{error}");
+        for (name, store) in names.into_iter().zip(&stores).take(2) {
+            let left = executor.read_tensor(&TensorResourceId::new(name)).unwrap();
+            assert_eq!(&left, store, "'{name}' changed: {reason}");
+        }
+    };
+    let names = ["k0", "v0", "k1", "v1"];
+    refused([1.0, 3.0], names, "hold 3 rows of 3");
+    refused([1.0, 0.5], names, "not a row position");
+    refused([1.0, 1.0], ["k0", "v0", "k0", "v1"], "share a store");
+}
+
 #[test]
 fn reference_cpu_honors_already_elapsed_deadline_as_timeout() {
     let provider = ReferenceCpuProvider::new();

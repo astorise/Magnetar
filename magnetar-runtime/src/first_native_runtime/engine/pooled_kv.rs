@@ -50,8 +50,19 @@ impl E2eRuntimeModelExecutionEngine {
         }
     }
 
-    /// [`Self::execute_step`]; a step refused Memory Manager admission is
-    /// retried once after the pool's free store sets are released.
+    /// Releases the store sets the pool keeps for later requests. Says whether
+    /// there were any.
+    pub(in crate::first_native_runtime) fn release_free_kv_sets(
+        &self,
+        runtime: &mut Runtime,
+    ) -> bool {
+        let freed = self.kv_pool.drain_free();
+        self.release_pooled_kv_sets(runtime, &freed);
+        !freed.is_empty()
+    }
+
+    /// [`Self::execute_step`]; a step that lacks memory is retried once after
+    /// the pool's free store sets are released.
     pub(in crate::first_native_runtime) fn execute_step_reclaiming(
         &self,
         runtime: &mut Runtime,
@@ -68,11 +79,9 @@ impl E2eRuntimeModelExecutionEngine {
             selecting,
         ) {
             Err(InferenceApiError::MemoryAdmissionFailed { reason }) => {
-                let freed = self.kv_pool.drain_free();
-                if freed.is_empty() {
+                if !self.release_free_kv_sets(runtime) {
                     return Err(InferenceApiError::MemoryAdmissionFailed { reason });
                 }
-                self.release_pooled_kv_sets(runtime, &freed);
                 self.execute_step(
                     runtime,
                     request,

@@ -91,7 +91,7 @@ impl ProductionLoadedModel {
     /// Refuses a verification pass whose rows would end past the model's
     /// position limit: the context length, or the geodesic hybrid limit when
     /// the architecture declares one.
-    fn check_extend_position_limit(
+    pub(super) fn check_extend_position_limit(
         &self,
         cached_token_count: u64,
         length: u64,

@@ -10,11 +10,14 @@ use crate::generation::EosOutputPolicy;
 use crate::speculative_generation::SpeculationSettings;
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId};
 
+mod arrivals_tests;
 mod held_pins_tests;
 mod offload_tests;
 mod revocation_tests;
 mod serving_tests;
+mod shared_graph_tests;
 mod steps_tests;
+mod together_tests;
 mod verify_tests;
 
 /// The production model the step API is compared against, loaded through
@@ -25,7 +28,15 @@ fn loaded_model() -> ProductionLoadedModel {
 
 /// [`loaded_model`] over `fixture` and its payloads.
 fn loaded_model_over(
+    parts: (E2eFixture, ProductionIntegrationPayloadSource),
+) -> ProductionLoadedModel {
+    loaded_model_on(parts, Arc::new(ReferenceCpuProvider::new()))
+}
+
+/// [`loaded_model_over`], executed by `provider`.
+fn loaded_model_on(
     (fixture, payload_source): (E2eFixture, ProductionIntegrationPayloadSource),
+    provider: Arc<dyn Provider>,
 ) -> ProductionLoadedModel {
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
@@ -40,7 +51,7 @@ fn loaded_model_over(
         fixture.clone(),
         &payload_source,
         ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
-        Arc::new(ReferenceCpuProvider::new()),
+        provider,
         Some(digest),
     )
     .expect("production loading succeeds")

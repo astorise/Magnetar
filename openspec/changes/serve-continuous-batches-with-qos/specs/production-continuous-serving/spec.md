@@ -15,6 +15,46 @@ Runtime SHALL admit real production sessions into mixed decode steps with isolat
 - **WHEN** one session cancels or errors during a submitted step
 - **THEN** only its future work stops and other sessions retain their correct state and outputs
 
+### Requirement: Sessions Join And Leave A Running Serving
+
+Runtime SHALL let a host add a session to those already running on a loaded model, and end one, between any two steps. A session SHALL get the tokens, the text and the finish reason that the generation loop gives its request alone, whatever runs beside it. A setting a served session does not carry SHALL be refused when the session is added, by name. A prompt SHALL be split only where its chunks give the result of one pass. A session whose prefill finds no memory beside others SHALL wait, with nothing of it kept and without being passed by a session that came later, until one of them ends.
+
+#### Scenario: A session arrives while another decodes
+
+- **GIVEN** a session that has emitted some of its tokens
+- **WHEN** a host adds a second session
+- **THEN** both advance in the next steps and each gets the tokens of its request alone
+
+#### Scenario: Memory holds one session
+
+- **GIVEN** two sessions that fit in memory one at a time
+- **WHEN** both are added
+- **THEN** the second begins once the first has ended, and both get their whole answers
+
+#### Scenario: The Device is full
+
+- **GIVEN** a session whose prefill the Memory Manager admitted
+- **WHEN** the Provider reports that the Device has no memory left for it
+- **THEN** the session waits as for a refusal of the Memory Manager, and any other failure of the Provider ends it at once
+
+#### Scenario: A lone request on a full Device
+
+- **GIVEN** a request that runs alone, served or not
+- **WHEN** the Device has no memory left for its prefill
+- **THEN** the stores kept for later requests are given back and the prefill runs once more, and the request ends with its answer or with the lack of memory as its error
+
+#### Scenario: A decode step on a full Device
+
+- **GIVEN** two sessions that have emitted tokens
+- **WHEN** the Device has no memory left for a step of one of them
+- **THEN** that session ends with the lack of memory as its error, and the other gets its whole answer
+
+#### Scenario: A model with recurrent state
+
+- **GIVEN** a model whose graph carries recurrent state
+- **WHEN** a prompt longer than a chunk is added
+- **THEN** the prompt runs in one step
+
 ### Requirement: E02 Fair chunked prefill
 
 The scheduler SHALL split supported long prefills by token/time budgets while preserving absolute positions and fair access for active decode work.

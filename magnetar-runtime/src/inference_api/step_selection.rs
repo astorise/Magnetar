@@ -1,0 +1,149 @@
+//! The token each step of a generation selects.
+
+use super::*;
+use crate::output_constraints::{ConstraintRuntime, ConstraintStep};
+use crate::sampling_plan::SamplingPlan;
+
+/// What one generation selects its tokens with, step after step: its output
+/// constraint, its sampling plan and its random stream. The generation loop
+/// and the served sessions select through it, so the same request gets the
+/// same tokens from both.
+pub(crate) struct StepSelector {
+    policy: SamplingPolicy,
+    plan: Option<SamplingPlan>,
+    constraint: Option<ConstraintRuntime>,
+    rng_state: Option<SamplingRngState>,
+}
+
+/// A token selected and not committed yet.
+pub(crate) struct SelectedToken {
+    pub(crate) token_id: TokenId,
+    pub(crate) token_index: usize,
+    /// Why the generation ends once this token is committed.
+    pub(crate) finish_reason: Option<FinishReason>,
+    /// `device`, or `reference: <reason>`, when a sampling plan decided.
+    pub(crate) plan: Option<String>,
+}
+
+impl StepSelector {
+    /// Compiles the output constraint and builds the sampling plan of
+    /// `request`. A grammar that is unsupported, over budget or without a
+    /// vocabulary, or a plan the planner rejects, fails here, before any step.
+    pub(crate) fn new(
+        request: &GenerationRequest,
+        policy: SamplingPolicy,
+    ) -> Result<Self, InferenceApiError> {
+        Ok(Self {
+            policy,
+            constraint: ConstraintRuntime::for_request(
+                &request.parameters,
+                &request.stop_conditions.eos.eos_token_ids,
+            )?,
+            plan: crate::generation::sampling_plan_for_request(request)?,
+            rng_state: None,
+        })
+    }
+
+    /// The request, without logits, that a Provider may select the next token
+    /// or its candidates with on the Device. `None` when the step has to be
+    /// selected from its logits: under a constraint, which masks them, or a
+    /// sampling plan.
+    pub(crate) fn for_device(
+        &self,
+        request: &GenerationRequest,
+        generated: &[TokenId],
+    ) -> Option<SamplingRequest> {
+        if self.constraint.is_some() || self.plan.is_some() {
+            return None;
+        }
+        crate::generation::sampling_request_for(
+            request,
+            generated,
+            Vec::new(),
+            self.policy.clone(),
+            None,
+        )
+        .ok()
+    }
+
+    /// Selects the token of `step`, which ran after `generated`. `for_device`
+    /// is what the step was executed with. Takes the logits: a commit does not
+    /// read them.
+    pub(crate) fn select(
+        &mut self,
+        request: &GenerationRequest,
+        generated: &[TokenId],
+        step: &mut RuntimeModelExecutionStep,
+        for_device: Option<SamplingRequest>,
+    ) -> Result<SelectedToken, InferenceApiError> {
+        if let Some(constraint) = &mut self.constraint {
+            constraint.mask_logits(&mut step.logits)?;
+        }
+        let rng_state = self.rng_state.take();
+        let mut decided_by = None;
+        let (updated_rng_state, selected) = match (&self.plan, &step.device_selection, for_device) {
+            (Some(plan), _, _) => {
+                let planned = crate::generation::decode_step_from_plan(
+                    request,
+                    plan,
+                    generated,
+                    std::mem::take(&mut step.logits),
+                    self.policy.clone(),
+                    rng_state,
+                )?;
+                decided_by = Some(planned.plan);
+                (planned.updated_rng_state, planned.step)
+            }
+            (None, Some(selection), Some(mut sampling)) => {
+                sampling.rng_state = rng_state;
+                let (sampling, step) = crate::generation::decode_step_from_device_selection(
+                    request, generated, &sampling, selection,
+                )?;
+                (sampling.updated_rng_state, step)
+            }
+            (None, _, _) => {
+                let (sampling, step) = decode_step_from_sampling_with_rng(
+                    request,
+                    generated,
+                    std::mem::take(&mut step.logits),
+                    self.policy.clone(),
+                    rng_state,
+                )?;
+                (sampling.updated_rng_state, step)
+            }
+        };
+        self.rng_state = updated_rng_state;
+        let mut finish_reason = selected.finish_reason;
+        if let Some(constraint) = &mut self.constraint
+            && constraint.advance(selected.token_id)? == ConstraintStep::Finished
+        {
+            // EOS under a constraint ends the output even in an EOS mode that
+            // does not stop on it.
+            finish_reason = finish_reason.or(Some(FinishReason::EosToken));
+        }
+        Ok(SelectedToken {
+            token_id: selected.token_id,
+            token_index: selected.token_index,
+            finish_reason,
+            plan: decided_by,
+        })
+    }
+}
+
+/// `output` with the time its steps took: `decode_millis` is `None` when no
+/// decode step ran.
+pub(crate) fn with_step_times(
+    mut output: GenerationOutput,
+    prefill_millis: Option<u64>,
+    decode_millis: Option<u64>,
+) -> GenerationOutput {
+    output.usage.prefill_duration_millis = prefill_millis;
+    output.usage.decode_duration_millis = decode_millis;
+    output.usage.tokens_per_second = measured_tokens_per_second(
+        output.usage.generated_tokens,
+        prefill_millis
+            .unwrap_or(0)
+            .saturating_add(decode_millis.unwrap_or(0)),
+    );
+    output
+}

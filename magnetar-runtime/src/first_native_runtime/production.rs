@@ -2607,6 +2607,19 @@ impl ProductionLoadedModel {
         .map(|_| ())
     }
 
+    /// The new tokens a request may generate: its own limit, the model's
+    /// default, or 64.
+    pub(super) fn max_new_tokens(&self, requested: Option<usize>) -> usize {
+        requested.unwrap_or_else(|| {
+            self.fixture
+                .manifest
+                .generation
+                .as_ref()
+                .and_then(|defaults| defaults.max_tokens)
+                .unwrap_or(64) as usize
+        })
+    }
+
     pub(super) fn prepare_generation(
         &mut self,
         request: ProductionGenerationRequest,
@@ -2620,14 +2633,7 @@ impl ProductionLoadedModel {
             max_generation_millis,
         } = request;
         crate::output_constraints::bind_vocabulary(&mut parameters, &self.fixture.tokenizer)?;
-        let max_tokens = max_new_tokens.unwrap_or_else(|| {
-            self.fixture
-                .manifest
-                .generation
-                .as_ref()
-                .and_then(|defaults| defaults.max_tokens)
-                .unwrap_or(64) as usize
-        });
+        let max_tokens = self.max_new_tokens(max_new_tokens);
         if max_tokens > 1 && !self.provider_supports_multi_step_decode {
             return Err(InferenceApiError::Unsupported {
                 reason: format!(
@@ -2827,6 +2833,23 @@ impl ProductionLoadedModel {
         }
     }
 
+    /// The text of a whole generation.
+    pub(super) fn decoded_text(&self, tokens: &[TokenId]) -> String {
+        decode_tokens_streaming(
+            &self.fixture.tokenizer,
+            StreamingDecodeRequest::new(tokens.to_vec()),
+        )
+        .map(|decoded| decoded.text)
+        .unwrap_or_else(|_| {
+            let tokens = tokens
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[generated token ids: {tokens}]")
+        })
+    }
+
     /// Retire request-owned state even when the generation loop returns early.
     /// Preserve the original error unless cleanup itself also fails.
     pub(super) fn cleanup_failed_request(
@@ -2876,21 +2899,7 @@ impl ProductionLoadedModel {
         if let Some(engine) = self.runtime.model_execution_engine().cloned() {
             engine.release_request_state(&mut self.runtime, request)?;
         }
-        let decoded_text = decode_tokens_streaming(
-            &self.fixture.tokenizer,
-            StreamingDecodeRequest::new(generation_result.output.generated_token_ids.clone()),
-        )
-        .map(|decoded| decoded.text)
-        .unwrap_or_else(|_| {
-            let tokens = generation_result
-                .output
-                .generated_token_ids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("[generated token ids: {tokens}]")
-        });
+        let decoded_text = self.decoded_text(&generation_result.output.generated_token_ids);
         let generation_result = generation_result.with_decoded_text(decoded_text);
         close_inference_session(&mut self.runtime, &session)?;
         self.runtime

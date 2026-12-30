@@ -6870,6 +6870,12 @@ pub(super) struct ReplayingExecutor {
     /// next one); 0 fails none.
     pub(super) fail_submission_in: AtomicU64,
     pub(super) invalidate_next_replay: AtomicBool,
+    /// Refuses to replay a capture once the storage of a resource it read or
+    /// wrote was replaced, as the CUDA Provider does.
+    pub(super) follow_storage: AtomicBool,
+    /// Offers no operator that serves a row of each of several sessions, so
+    /// that each one decodes in steps of its own.
+    pub(super) one_session_a_step: AtomicBool,
     /// Refuses to begin a capture for lack of memory, as a Provider that
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
@@ -6882,6 +6888,17 @@ pub(super) struct ReplayingExecutor {
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
     pub(super) zero_on_provider: AtomicBool,
     pub(super) zeroed_tensors: AtomicU64,
+    /// Refuses to zero a KV store, as a full Device does, while it holds this
+    /// many of them; 0 refuses none.
+    pub(super) room_for_stores: AtomicU64,
+    pub(super) zeroed_ids: Mutex<BTreeSet<TensorResourceId>>,
+    /// Has the Kernel that completes this many completions from now (1 is the
+    /// next one) report a full Device; 0 has none.
+    pub(super) fill_device_in: AtomicU64,
+    /// Has every later Kernel report it too.
+    pub(super) device_stays_full: AtomicBool,
+    /// How that Kernel fails.
+    pub(super) device_says: Mutex<KernelFailure>,
     /// Reports half the default layout formula's bytes from
     /// `kv_store_stored_bytes` (finding #442 audit fixture,
     /// `quantize-kv-history`): proves the dispatch admits a store at the
@@ -6912,6 +6929,25 @@ pub(super) struct ReplayingState {
     pub(super) offsets: Vec<u64>,
     /// Each replayed capture, in order.
     pub(super) replays: Vec<StepCaptureId>,
+    /// How many times the storage of each resource was replaced.
+    pub(super) replaced: BTreeMap<TensorResourceId, u64>,
+}
+
+/// How a Kernel of [`ReplayingExecutor`] fails.
+#[derive(Clone, Debug)]
+pub(super) enum KernelFailure {
+    /// It completes with this error, as one of the CUDA Provider does.
+    Result(KernelError),
+    /// The Provider gives an error of this code in place of a result.
+    NoResult(ProviderExecutionErrorCode),
+}
+
+impl KernelFailure {
+    pub(super) fn full_device() -> Self {
+        Self::Result(KernelError::KernelOutOfDeviceMemory {
+            reason: "a test asked for a full Device".into(),
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -6919,6 +6955,9 @@ pub(super) struct RecordingCapture {
     pub(super) advancing: Vec<String>,
     pub(super) invocations: Vec<(KernelAdvertisement, OperatorSpec, KernelInvocation)>,
     pub(super) poisoned: bool,
+    /// The storage of each resource it read or wrote, as counted by
+    /// [`ReplayingState::replaced`].
+    pub(super) storage: BTreeMap<TensorResourceId, u64>,
 }
 
 impl ReplayingExecutor {
@@ -6929,6 +6968,8 @@ impl ReplayingExecutor {
             fail_capture: AtomicBool::new(false),
             fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
+            follow_storage: AtomicBool::new(false),
+            one_session_a_step: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
@@ -6936,6 +6977,11 @@ impl ReplayingExecutor {
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
+            room_for_stores: AtomicU64::new(0),
+            zeroed_ids: Mutex::default(),
+            fill_device_in: AtomicU64::new(0),
+            device_stays_full: AtomicBool::new(false),
+            device_says: Mutex::new(KernelFailure::full_device()),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
             skew_kernel: Mutex::default(),
             logits_rows: Mutex::default(),
@@ -6954,6 +7000,26 @@ impl ReplayingExecutor {
                 self.inner.write_tensor(id, tensor);
             }
         }
+    }
+
+    /// Notes that `id` has other storage from now on.
+    fn replace_storage(&self, id: &TensorResourceId) {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .replaced
+            .entry(id.clone())
+            .or_default() += 1;
+    }
+
+    /// How many of the stores it zeroed it holds now, `but` aside.
+    pub(super) fn zeroed_held(&self, but: &TensorResourceId) -> u64 {
+        let zeroed = self.zeroed_ids.lock().unwrap();
+        zeroed
+            .iter()
+            .filter(|id| *id != but && self.inner.resident_shape(id).is_some())
+            .count() as u64
     }
 
     pub(super) fn poison_if_recording(&self) {
@@ -7045,6 +7111,12 @@ impl ProviderExecutionApi for ReplayingExecutor {
                     .unwrap_or(0),
             );
         }
+        for output in &invocation.outputs {
+            let shape = &output.resource.descriptor.shape.dimensions;
+            if self.inner.resident_shape(&output.resource.id).as_ref() != Some(shape) {
+                self.replace_storage(&output.resource.id);
+            }
+        }
         if let Some(recording) = self.state.lock().unwrap().recording.as_mut() {
             recording.invocations.push((
                 advertisement.clone(),
@@ -7062,7 +7134,31 @@ impl ProviderExecutionApi for ReplayingExecutor {
         &self,
         handle: &ProviderExecutionHandle,
     ) -> Result<KernelResult, ProviderExecutionError> {
-        self.inner.complete_kernel(handle)
+        let mut result = self.inner.complete_kernel(handle)?;
+        let countdown = self.fill_device_in.load(Ordering::SeqCst);
+        if countdown == 0 {
+            return Ok(result);
+        }
+        if countdown > 1 || !self.device_stays_full.load(Ordering::SeqCst) {
+            self.fill_device_in.store(countdown - 1, Ordering::SeqCst);
+        }
+        if countdown > 1 {
+            return Ok(result);
+        }
+        match self.device_says.lock().unwrap().clone() {
+            KernelFailure::Result(error) => {
+                result.status = KernelResultStatus::Failed;
+                result.error = Some(error);
+                Ok(result)
+            }
+            KernelFailure::NoResult(code) => Err(ProviderExecutionError::new(
+                code,
+                ProviderExecutionPhase::Complete,
+                handle.provider.clone(),
+                handle.device.clone(),
+                "a test asked for it",
+            )),
+        }
     }
     fn write_tensor(
         &self,
@@ -7070,6 +7166,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
         self.poison_if_recording();
+        self.replace_storage(&id);
         self.inner.write_tensor(id, tensor);
         Ok(())
     }
@@ -7077,6 +7174,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         self.inner.read_tensor(id)
     }
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
+        self.replace_storage(id);
         Ok(self.inner.release_tensor(id))
     }
     fn release_admitted_tensor(
@@ -7084,6 +7182,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         memory: &mut MemoryManager,
         id: &TensorResourceId,
     ) -> Result<bool, ProviderExecutionError> {
+        self.replace_storage(id);
         Ok(self.inner.release_admitted_tensor(memory, id))
     }
     fn write_tensor_admitted(
@@ -7095,6 +7194,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         owner: MemoryAllocationOwner,
     ) -> Result<(), MemoryError> {
         self.poison_if_recording();
+        self.replace_storage(&resource_id);
         self.inner
             .write_tensor_admitted(memory, resource_id, tensor, class, owner)
     }
@@ -7111,6 +7211,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
     ) -> Result<(), ProviderExecutionError> {
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
+            self.replace_storage(&id);
         }
         self.inner.write_tensor_value(id, value)
     }
@@ -7127,6 +7228,17 @@ impl ProviderExecutionApi for ReplayingExecutor {
         let len = shape.iter().product::<u64>() as usize;
         let zeros = HostTensor::new(shape.to_vec(), vec![0.0; len])
             .map_err(|_| Self::failure("zeroed tensor shape"))?;
+        let room = self.room_for_stores.load(Ordering::SeqCst);
+        if room > 0 && self.zeroed_held(id) >= room {
+            return Err(ProviderExecutionError::new(
+                ProviderExecutionErrorCode::OutOfMemory,
+                ProviderExecutionPhase::Submit,
+                ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+                None,
+                "the Device is full",
+            ));
+        }
+        self.zeroed_ids.lock().unwrap().insert(id.clone());
         self.zeroed_tensors.fetch_add(1, Ordering::SeqCst);
         self.inner
             .write_tensor_value(id.clone(), TensorValue::Host(zeros))
@@ -7215,6 +7327,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
     ) -> Result<(), TensorValueAdmissionError> {
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
+            self.replace_storage(&resource_id);
         }
         self.inner
             .write_tensor_value_admitted(memory, resource_id, value, class, owner)
@@ -7270,10 +7383,17 @@ impl ProviderExecutionApi for ReplayingExecutor {
     }
     fn end_step_capture(&self) -> Result<StepCaptureId, ProviderExecutionError> {
         let mut state = self.state.lock().unwrap();
-        let recording = state
+        let mut recording = state
             .recording
             .take()
             .ok_or_else(|| Self::failure("no capture in progress"))?;
+        for (_, _, invocation) in &recording.invocations {
+            for resource in invocation.inputs.iter().chain(&invocation.outputs) {
+                let id = &resource.resource.id;
+                let count = state.replaced.get(id).copied().unwrap_or_default();
+                recording.storage.insert(id.clone(), count);
+            }
+        }
         if recording.poisoned || self.fail_capture.load(Ordering::SeqCst) {
             return Err(Self::failure("the capture wrote host data"));
         }
@@ -7309,6 +7429,16 @@ impl ProviderExecutionApi for ReplayingExecutor {
             })?;
         {
             let mut state = self.state.lock().unwrap();
+            let replaced = |(id, count): &(&TensorResourceId, &u64)| {
+                state.replaced.get(*id).copied().unwrap_or_default() != **count
+            };
+            if self.follow_storage.load(Ordering::Relaxed)
+                && let Some((id, _)) = capture.storage.iter().find(replaced)
+            {
+                return Err(StepReplayError::Invalidated {
+                    reason: format!("'{id}' no longer has its captured storage"),
+                });
+            }
             state.offsets.push(offset);
             state.replays.push(id.clone());
         }
@@ -7434,7 +7564,11 @@ impl Provider for ReplayingProvider {
         self.inner.devices()
     }
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
-        self.inner.kernel_advertisements()
+        let mut advertisements = self.inner.kernel_advertisements();
+        if self.executor.one_session_a_step.load(Ordering::Relaxed) {
+            advertisements.retain(|kernel| !kernel.id.name.ends_with("-by-row"));
+        }
+        advertisements
     }
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
         Some(self.executor.clone())

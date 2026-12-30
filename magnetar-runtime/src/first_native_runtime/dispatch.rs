@@ -1242,11 +1242,9 @@ fn dispatch_reference_cpu_operator_multi_inner(
                 if super::decode_program::is_recording() {
                     fresh_inputs.push((input_index, id.clone(), tensor.clone()));
                 }
-                ctx.provider.write_tensor(id, tensor).map_err(|error| {
-                    InferenceApiError::ProviderTensorWriteFailed {
-                        reason: error.to_string(),
-                    }
-                })?;
+                ctx.provider
+                    .write_tensor(id, tensor)
+                    .map_err(|error| provider_write_failed(&error, error.to_string()))?;
                 resource
             }
             // Already resident under `id` in the resolved Provider's own
@@ -1410,10 +1408,11 @@ fn dispatch_reference_cpu_operator_multi_inner(
     let handle = ctx
         .provider
         .submit_kernel(advertisement, operator_spec, &plan.invocation, memory)
-        .map_err(|error| InferenceApiError::ProviderUnavailable {
-            reason: format!(
+        .map_err(|error| {
+            let reason = format!(
                 "Reference CPU dispatch for {operation_id} could not be submitted: {error}"
-            ),
+            );
+            provider_run_failed(&error, reason)
         })?;
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::ProviderSubmitted,
@@ -1432,26 +1431,16 @@ fn dispatch_reference_cpu_operator_multi_inner(
     // twice from this single call site, but the check keeps this path
     // honest about what "complete" means).
     let kernel_result = ctx.provider.complete_kernel(&handle).map_err(|error| {
-        InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} could not be completed: {error}"
-            ),
-        }
+        let reason =
+            format!("Reference CPU dispatch for {operation_id} could not be completed: {error}");
+        provider_run_failed(&error, reason)
     })?;
     phases.record_operator(
         execute_clock,
         StepPhase::KernelExecute,
         advertisement.implemented_operator.name(),
     );
-    let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
-    if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} failed: {:?}",
-                dispatch_result.error
-            ),
-        });
-    }
+    let dispatch_result = succeeded(&plan, kernel_result, operation_id)?;
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(
             operation_id,
@@ -1542,6 +1531,66 @@ pub(super) fn dispatch_reference_cpu_operator(
             reason: format!("Reference CPU dispatch for {operation_id} produced no output"),
         })?;
     Ok((dispatch_result, output_tensor))
+}
+
+/// Why a Provider did not hold a value. A full Device is a lack of memory, as a
+/// refusal of the Memory Manager is: it ends when others give theirs back, so
+/// a caller may wait for that. Any other failure is final.
+pub(super) fn provider_write_failed(
+    error: &ProviderExecutionError,
+    reason: String,
+) -> InferenceApiError {
+    if out_of_memory(error.code) {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderTensorWriteFailed { reason }
+    }
+}
+
+/// Why a Kernel was not submitted or completed, a full Device told apart as in
+/// [`provider_write_failed`].
+pub(super) fn provider_run_failed(
+    error: &ProviderExecutionError,
+    reason: String,
+) -> InferenceApiError {
+    if out_of_memory(error.code) {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderUnavailable { reason }
+    }
+}
+
+fn out_of_memory(code: ProviderExecutionErrorCode) -> bool {
+    matches!(
+        code,
+        ProviderExecutionErrorCode::OutOfMemory | ProviderExecutionErrorCode::ResourceExhausted
+    )
+}
+
+/// The result of a Kernel that ran, or why it did not succeed: a full Device
+/// told apart as in [`provider_write_failed`].
+fn succeeded(
+    plan: &KernelDispatchPlan,
+    result: KernelResult,
+    operation_id: &str,
+) -> Result<KernelDispatchResult, InferenceApiError> {
+    let device_is_full = matches!(
+        result.error,
+        Some(KernelError::KernelOutOfDeviceMemory { .. })
+    );
+    let result = KernelDispatchResult::from_kernel_result(plan, result);
+    if result.status == KernelResultStatus::Succeeded {
+        return Ok(result);
+    }
+    let reason = format!(
+        "Reference CPU dispatch for {operation_id} failed: {:?}",
+        result.error
+    );
+    Err(if device_is_full {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderUnavailable { reason }
+    })
 }
 
 pub(super) fn runtime_generation_failed(error: impl std::fmt::Display) -> InferenceApiError {
@@ -1663,13 +1712,16 @@ pub(super) fn resolve_output_target(
 /// uniformly here, by wrapping the entire post-admission call rather than
 /// distinguishing where exactly it failed).
 ///
-/// `provider.release_tensor` runs first, Memory Manager second (audit-
-/// complet-cuda-hot-path-2026-09-08's Correctif B): a submit-time failure
-/// never reached the Provider, so `release_tensor` is a correctly-`Ok(false)`
-/// no-op there -- calling it unconditionally rather than trying to guess
-/// whether the Provider materialized anything is simpler and no less
-/// correct, since `release_tensor` is documented idempotent for exactly
-/// this "nothing to release" case. Best-effort on both sides: this runs on
+/// `provider.release_admitted_tensor` runs first, Memory Manager second
+/// (audit-complet-cuda-hot-path-2026-09-08's Correctif B): a submit-time
+/// failure never reached the Provider, so the release is a
+/// correctly-`Ok(false)` no-op there -- calling it unconditionally rather
+/// than trying to guess whether the Provider materialized anything is simpler
+/// and no less correct, since it is documented idempotent for exactly this
+/// "nothing to release" case. It also gives back what the Provider admitted
+/// itself for the resource, which an earlier step may have left: no later
+/// step writes a resource of a request that ends here, so nothing else
+/// would. Best-effort on both sides: this runs on
 /// an already-failing path, so a further failure releasing either side is
 /// not itself surfaced -- the original dispatch error is what the caller
 /// needs to see.
@@ -1678,7 +1730,7 @@ pub(super) fn rollback_pre_admitted_output(
     memory: &mut MemoryManager,
     id: &TensorResourceId,
 ) {
-    let _ = provider.release_tensor(id);
+    let _ = provider.release_admitted_tensor(memory, id);
     if let Some(residency) = memory.remove_tensor_residency(id)
         && let Some(allocation) = residency.allocation
     {
@@ -1923,11 +1975,9 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
                 if super::decode_program::is_recording() {
                     fresh_inputs.push((input_index, id.clone(), tensor.clone()));
                 }
-                ctx.provider.write_tensor(id, tensor).map_err(|error| {
-                    InferenceApiError::ProviderTensorWriteFailed {
-                        reason: error.to_string(),
-                    }
-                })?;
+                ctx.provider
+                    .write_tensor(id, tensor)
+                    .map_err(|error| provider_write_failed(&error, error.to_string()))?;
                 resource
             }
             NodeInputResource::Resident(id, descriptor) => {
@@ -2006,30 +2056,21 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
             &plan.invocation,
             memory,
         )
-        .map_err(|error| InferenceApiError::ProviderUnavailable {
-            reason: format!(
+        .map_err(|error| {
+            let reason = format!(
                 "Reference CPU dispatch for {operation_id} could not be submitted: {error}"
-            ),
+            );
+            provider_run_failed(&error, reason)
         })?;
     if let Some(workspace) = plan.workspace_reservation.take() {
         let _ = memory.release(workspace);
     }
     let kernel_result = ctx.provider.complete_kernel(&handle).map_err(|error| {
-        InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} could not be completed: {error}"
-            ),
-        }
+        let reason =
+            format!("Reference CPU dispatch for {operation_id} could not be completed: {error}");
+        provider_run_failed(&error, reason)
     })?;
-    let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
-    if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} failed: {:?}",
-                dispatch_result.error
-            ),
-        });
-    }
+    succeeded(&plan, kernel_result, operation_id)?;
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(
             operation_id,
@@ -2625,9 +2666,18 @@ pub(super) fn dispatch_qwen_rope(
         frequency_scaling,
         None,
         None,
-        position_offset,
+        RopePositions::From(position_offset),
         output_target,
     )
+}
+
+/// Where the rows of a rotation stand.
+pub(super) enum RopePositions {
+    /// Consecutive tokens of one sequence, the first at this position.
+    From(u64),
+    /// One token of as many sessions, each at its own position
+    /// (`rope-by-row`, `decode-sessions-in-one-pass`).
+    ByRow(NodeValue),
 }
 
 /// [`dispatch_qwen_rope`] for a graph node, with its partial rotation
@@ -2644,7 +2694,7 @@ pub(super) fn dispatch_rope_node(
     frequency_scaling: Option<&crate::operator::RopeBandedFrequencyScaling>,
     yarn: Option<&crate::operator::RopeYarnFrequencyScaling>,
     partial_rotary_factor: Option<f64>,
-    position_offset: u64,
+    positions: RopePositions,
     output_target: Option<OutputTarget>,
 ) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
     let mut attributes = BTreeMap::new();
@@ -2669,14 +2719,20 @@ pub(super) fn dispatch_rope_node(
         "dimension".into(),
         OperatorAttributeValue::Integer(rope_config.dimension as i64),
     );
-    attributes.insert(
-        "position_mode".into(),
-        OperatorAttributeValue::String(rope_config.position_mode.as_str().into()),
-    );
-    attributes.insert(
-        "position_offset".into(),
-        OperatorAttributeValue::Integer(position_offset as i64),
-    );
+    let operator = match &positions {
+        RopePositions::From(position_offset) => {
+            attributes.insert(
+                "position_mode".into(),
+                OperatorAttributeValue::String(rope_config.position_mode.as_str().into()),
+            );
+            attributes.insert(
+                "position_offset".into(),
+                OperatorAttributeValue::Integer(*position_offset as i64),
+            );
+            "rope"
+        }
+        RopePositions::ByRow(_) => "rope-by-row",
+    };
     attributes.insert(
         "head_count".into(),
         OperatorAttributeValue::Integer(head_count as i64),
@@ -2691,11 +2747,13 @@ pub(super) fn dispatch_rope_node(
         // A Kernel that ignored these attributes would rotate with unscaled
         // frequencies and silently degrade every token: refuse a Provider
         // whose `rope` Kernels do not all declare that they honour them.
-        if let Some(provider) = ctx
-            .prepared_plan
-            .as_ref()
-            .and_then(|plan| plan.node_bindings.first())
-            .map(|binding| binding.provider.clone())
+        // (The graph of `rope-by-row` is built only for Kernels that do.)
+        if operator == "rope"
+            && let Some(provider) = ctx
+                .prepared_plan
+                .as_ref()
+                .and_then(|plan| plan.node_bindings.first())
+                .map(|binding| binding.provider.clone())
             && !rope_banded_scaling_supported(ctx.runtime, &provider)
         {
             return Err(InferenceApiError::KernelUnavailable {
@@ -2709,11 +2767,15 @@ pub(super) fn dispatch_rope_node(
         scaling.insert_attributes(&mut attributes);
     }
     let output_descriptor = f32_tensor_descriptor_from_shape(input.shape());
+    let mut resources = vec![node_input_resource(operation_id, "input", input)];
+    if let RopePositions::ByRow(positions) = positions {
+        resources.push(node_input_resource(operation_id, "positions", positions));
+    }
     dispatch_reference_cpu_operator_pre_admitted(
         ctx,
         operation_id,
-        dispatch_operator_id("rope", OperatorFamily::PositionEncoding),
-        vec![node_input_resource(operation_id, "input", input)],
+        dispatch_operator_id(operator, OperatorFamily::PositionEncoding),
+        resources,
         output_descriptor,
         output_target,
         attributes,

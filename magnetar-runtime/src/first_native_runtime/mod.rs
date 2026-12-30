@@ -175,16 +175,20 @@ mod reuse;
 mod row_gather;
 mod segments;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-// No production caller yet: the step API and serving executor are reached
-// from the unit tests only, so the non-test build allows dead code here.
+// Parts of the step API and the batch entry of the serving executor are
+// reached from the unit tests only, so the non-test build allows dead code
+// here. `ProductionLoadedModel::serve` is the production entry.
 #[allow(dead_code)]
 mod session_steps;
 // The step API's types, nameable by callers that match its outcomes.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub use session_steps::{
-    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, RestoreChoice,
-    SessionOffloadError, SessionOffloadReceipt, SessionRestore, inspectable_rng,
+    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionServing,
+    RestoreChoice, ServedEvent, ServedUpdate, SessionOffloadError, SessionOffloadReceipt,
+    SessionRestore, inspectable_rng,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod shared_decode;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod text_deltas;
 mod weights;
