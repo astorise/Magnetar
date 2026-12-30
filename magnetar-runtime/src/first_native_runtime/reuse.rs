@@ -706,8 +706,7 @@ impl ProductionLoadedModel {
             if should_cancel(generated.len()) {
                 break FinishReason::Cancelled;
             }
-            let logits = self.step_decode(session)?;
-            token = selector.select(session.committed_tokens(), logits)?;
+            token = selector.decode(self, session)?;
             self.step_commit(session, token)?;
         };
         Ok(StepGeneration {
