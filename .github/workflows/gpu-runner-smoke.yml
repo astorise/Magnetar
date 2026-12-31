@@ -1,7 +1,7 @@
 name: GPU Runner Smoke Test
 
-# Measurement branch, not for merge: the recordings that a full pass keeps, and
-# the next pass begun before the bookkeeping of the last one.
+# Measurement branch, not for merge: the tokens of a pass's rows asked for one
+# by one, and together.
 
 on:
   workflow_dispatch:
@@ -101,12 +101,12 @@ jobs:
             git -C "providers/$1" checkout -q "$3"
           }
           fetch cpu Magnetar-provider-CPU 2806970b99f60650098452d3be76f6744cde2d0c
-          fetch cuda Magnetar-provider-CUDA 7c456f33118f2381a92d6f03347bb27eb3ed1423
+          fetch cuda Magnetar-provider-CUDA a704367c7633cb03848000581361d51fb40bafa3
       - name: The CUDA Provider's tests on real hardware
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
           RUST_MIN_STACK: "16777216"
-        run: CARGO_INCREMENTAL=0 cargo test --locked --manifest-path providers/cuda/Cargo.toml by_row -- --include-ignored
+        run: CARGO_INCREMENTAL=0 cargo test --locked --manifest-path providers/cuda/Cargo.toml -- --include-ignored by_row select sampling_candidates
       - name: Build the server before and after
         shell: bash
         run: |
@@ -115,29 +115,22 @@ jobs:
           mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for version in before:3a75128c2cb6ff391060ffaa06f3ed88d7a860d6 after:5b307ec58f6a84ed8b82444563d5421e3905edf1; do
+          for version in alone:5b307ec58f6a84ed8b82444563d5421e3905edf1 together:8f0d1a1fa6597426aa4d59d8102e3f72dc8a5d82; do
             git checkout -q "${version#*:}"
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
             cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
           done
           sha256sum "$RUNNER_TEMP"/servers/*
-      - name: How each pass runs under load, three versions in turn
+      - name: How each pass runs under load, two versions in turn
         timeout-minutes: 30
         shell: bash
         env:
           MAGNETAR_MAX_ACTIVE_SESSIONS: "8"
         run: |
           set -eu
-          # The version after with its passes begun in their turn has the kept
-          # recordings alone.
-          for version in before kept ahead ahead kept before; do
+          for version in alone together together alone alone together; do
             echo "=== $version"
-            case "$version" in
-              before) server=before; ahead=0 ;;
-              kept) server=after; ahead=0 ;;
-              ahead) server=after; ahead=1 ;;
-            esac
-            MAGNETAR_LAUNCH_AHEAD=$ahead python3 -I tools/measure_captures.py "$RUNNER_TEMP/servers/$server" "$RUNNER_TEMP/server-models" cuda 25 0 1,2,4,8
+            python3 -I tools/measure_captures.py "$RUNNER_TEMP/servers/$version" "$RUNNER_TEMP/server-models" cuda 25 0 1,2,4,8
           done
       - name: Remove what this job put in the runner's volume
         if: always()
