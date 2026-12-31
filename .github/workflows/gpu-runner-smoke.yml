@@ -115,7 +115,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for version in before:3a75128c2cb6ff391060ffaa06f3ed88d7a860d6 after:SERVER_FULL; do
+          for version in before:3a75128c2cb6ff391060ffaa06f3ed88d7a860d6 after:5b307ec58f6a84ed8b82444563d5421e3905edf1; do
             git checkout -q "${version#*:}"
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
             cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
