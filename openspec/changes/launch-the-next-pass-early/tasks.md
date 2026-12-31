@@ -8,7 +8,9 @@
 
 ## 2. Provider
 
-- [x] 2.1 Say it in the CUDA Provider. Test on a GPU: a selection right after a replay gives the token of that replay.
+- [ ] 2.1 Say it in the CUDA Provider. Test on a GPU: a selection right after a replay gives the token of that replay.
+
+  Written, with its test, on the Provider's branch `claude/begin-replays-early`. The box is ticked when it is merged and pinned: until then, no pass begins early with the pinned Provider.
 - [ ] 2.2 Pin it.
 
 ## 3. Measurement

@@ -3,6 +3,8 @@
 - [x] 1.1 Let a Provider replay a captured pass over other stores: `replays_on_other_stores` and `replay_step_on`, each with a default.
 - [x] 1.2 Write the check of the stores once, for every Provider. Tests: each store that does not fit is refused.
 
+  The check is `CapturedRowStores`, for Providers to call. The Runtime cannot tell whether one does, and does not rely on it (`design.md`, D6).
+
 ## 2. Runtime
 
 - [x] 2.1 Serve any group of as many sessions with one recording. Tests, on a Provider that refuses a replay whose storage moved: other sessions, other positions, a session replaced, stores that are smaller, larger, or released; every logits row compared with the same session alone.

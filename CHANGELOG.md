@@ -22,8 +22,13 @@
 - `ProviderExecutionApi::replays_on_other_stores` and `replay_step_on` let a
   Provider replay a captured pass of several sessions over the KV stores of
   others. Both have a default, so no implementation breaks: without them, such
-  a pass runs node by node. `operator_semantics::CapturedRowStores` checks the
-  stores of such a replay for every Provider.
+  a pass runs node by node.
+- `operator_semantics::CapturedRowStores` is for the Providers that implement
+  them: `capture` gathers the stores of a pass as it is captured, `row_of` says
+  which row a store is of, and `replay_on` checks where a replay puts them. Its
+  two halves can be called apart: `place` for the stores, whose answer
+  `PlacedRowStores` a Provider may keep, and `positions` for the rows'
+  positions.
 - `ProviderExecutionApi::replays_in_background` tells that a Provider's replays
   run behind the caller. The next pass of served sessions then begins before
   the tokens of the last one are committed and reported. It has a default, so no
@@ -44,7 +49,8 @@
 - `ProductionServing::submit` accepts requests that speculate, which it refused.
   A served session verifies drafts while it is the only one that decodes, or
   where the sessions of the model cannot share a pass. Its answer is the one it
-  gives without speculation.
+  gives without speculation. A recurrent model, which `generate` refuses to
+  speculate with, answers without drafts and says so.
 - A pass that verifies drafts is captured and replayed on Providers that
   capture steps, as a decode step is. It runs as the next of 1, 2, 4 and 7
   drafts.
