@@ -60,30 +60,35 @@ the first one: median and range of 5 runs. Sampling is at temperature 0.7,
 `top_p` 0.9 and seed 1.
 
 On the optimized CPU Provider, on a hosted runner of GitHub with 4 CPUs (Intel
-Xeon 6975P-C):
+Xeon Platinum 8370C):
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 28.4 (28.0–28.6) | 66.7 (65.5–67.7) | 62.6 (61.5–62.8) |
-| | sampled | 27.9 (27.4–28.4) | 64.9 (63.0–65.9) | 59.7 (59.5–60.3) |
-| Turn a list into JSON | greedy | 28.9 (28.7–29.2) | 35.9 (35.7–36.5) | 33.0 (32.8–33.4) |
-| | sampled | 27.0 (26.6–28.1) | 34.2 (33.5–35.1) | 31.1 (31.0–32.2) |
-| Write a story | greedy | 28.1 (27.7–28.7) | 28.7 (28.2–29.5) | 28.2 (28.2–29.0) |
-| | sampled | 27.1 (27.0–27.7) | 27.7 (27.4–28.0) | 27.4 (27.1–27.7) |
+| Rewrite a Python class | greedy | 27.2 (26.3–27.6) | 56.7 (55.7–57.3) | 52.5 (51.4–53.1) |
+| | sampled | 26.8 (26.3–26.9) | 54.2 (50.1–54.6) | 50.8 (50.0–51.1) |
+| Turn a list into JSON | greedy | 27.7 (27.5–28.1) | 33.3 (31.4–33.7) | 30.5 (30.2–30.7) |
+| | sampled | 26.4 (26.3–27.1) | 31.8 (31.1–32.3) | 29.3 (28.9–29.6) |
+| Write a story | greedy | 28.3 (28.0–29.0) | 28.2 (27.7–28.9) | 28.2 (27.6–29.3) |
+| | sampled | 27.1 (26.8–27.2) | 27.2 (26.6–27.3) | 26.8 (26.0–27.1) |
 
 Every run gave exactly the tokens of the run without speculation: 90 runs, for
 the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
 The requests and the timing are the test `real_checkpoint_speculation` of
-`integration-tests/production-loading`. The figures are those of
-[run 52845855782](https://github.com/astorise/Magnetar/actions/runs/52845855782),
-which builds commit `83e47781` of this repository.
+`integration-tests/production-loading`. The figures and the counts of guesses are
+those of
+[run 52923534998](https://github.com/astorise/Magnetar/actions/runs/52923534998),
+which builds commit `1a781eaf` of this repository.
 
 - **Text copied from the prompt gains.** With up to 4 guesses, 107 of the 132
   tokens guessed for the class were right.
 - **Text that repeats nothing gains nothing.** The story made between 4 and 23
-  guesses in 150 tokens. A step without a guess is an ordinary step.
+  guesses in 150 tokens, and its speed stays within the ranges. A step without a
+  guess is an ordinary step.
 - **The JSON is in between.** 43 of its 95 guesses were right with up to 4
-  guesses. That gains 24 to 27 %.
+  guesses. That gains 20 %.
+- **A longer pass costs more.** A pass that checks 1, 2, 4 or 7 guesses takes
+  45.5, 51.5, 70.0 or 114.5 ms there, and a step without a guess 37.1 ms. Here 7
+  guesses gain less than 4.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
 The first two passes of each length are slower: the first runs operator by
