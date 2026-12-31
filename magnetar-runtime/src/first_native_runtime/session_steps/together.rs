@@ -283,8 +283,9 @@ impl ProductionLoadedModel {
             selected,
             replayed,
         } = ran?;
-        // The Device settled the first rows, and the host reads the others.
-        let read = rows - selected.len();
+        // The Device settled the first rows. The host selects the others, from
+        // logits that come to it for all rows at once.
+        let read = if selected.len() == rows { 0 } else { rows };
         let logits = if read == 0 {
             Vec::new()
         } else {

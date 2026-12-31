@@ -2,7 +2,9 @@
 
 ### Requirement: A Shared Pass Selects Where Its Logits Are
 
-When a pass of several sessions is replayed and each session's token can be selected without its logits, Runtime SHALL ask the Provider to select each row's token, or its candidates, under the rules of the session the row belongs to. It SHALL read the logits to the host when the Provider does not settle every row. Each session SHALL get the token it gets from its own logits.
+When a pass of several sessions is replayed and each session's token can be selected without its logits, Runtime SHALL ask the Provider to select each row's token, or its candidates, under the rules of the session the row belongs to. It SHALL read the logits of every row to the host when the Provider does not settle every row, and SHALL count them all as read. Each session SHALL get the token it gets from its own logits.
+
+- **Status:** tested on a test Provider that replays over the Reference CPU. The Providers pinned by the repository run no shared pass (`design.md`, D4).
 
 #### Scenario: Every row is settled
 

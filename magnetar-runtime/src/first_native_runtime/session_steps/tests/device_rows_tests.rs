@@ -49,6 +49,14 @@ fn drawn(prompt: &str, seed: u64) -> ProductionGenerationRequest {
     request
 }
 
+/// One that top-p alone bounds, at another temperature than the others'.
+fn drawn_from_a_nucleus(prompt: &str, seed: u64) -> ProductionGenerationRequest {
+    let mut request = seeded(prompt, 12, seed);
+    request.parameters.temperature = 0.4;
+    request.parameters.top_p = Some(0.6);
+    request
+}
+
 fn columns(model: &ProductionLoadedModel) -> u64 {
     model.fixture.config.architecture.vocabulary_size
 }
@@ -61,7 +69,7 @@ fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
     let requests = [
         request("abcdefgh", 12),
         drawn("hi", 5),
-        drawn("hey you", 9),
+        drawn_from_a_nucleus("hey you", 9),
         request("hey", 12),
     ];
     let stats = served_at_once(&mut model, &requests);
@@ -84,13 +92,18 @@ fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
     );
 }
 
+/// Each step is settled on the Device or has its row read, and none is both,
+/// where no pass mixes the two.
 fn assert_every_row_is_accounted_for(stats: &DeviceSelectionStats) {
-    let settled = stats.settled_greedy_columns + stats.settled_candidate_selections;
     assert_eq!(
-        settled + stats.full_row_readbacks,
+        settled(stats) + stats.full_row_readbacks,
         stats.decode_steps,
         "{stats:?}"
     );
+}
+
+fn settled(stats: &DeviceSelectionStats) -> u64 {
+    stats.settled_greedy_columns + stats.settled_candidate_selections
 }
 
 /// The rows before the first one that the Device does not settle keep its
@@ -99,25 +112,28 @@ fn assert_every_row_is_accounted_for(stats: &DeviceSelectionStats) {
 #[test]
 fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
     let requests = [request("abcdefgh", 12), drawn("hi", 5), drawn("hey you", 9)];
-    let settled = |rows| {
+    let served = |rows| {
         let (mut model, _) = device_selecting(rows);
         let stats = served_at_once(&mut model, &requests);
-        assert_every_row_is_accounted_for(&stats);
-        (
-            stats.settled_greedy_columns + stats.settled_candidate_selections,
-            stats,
-        )
+        let values = stats.full_row_readbacks * columns(&model);
+        assert_eq!(stats.logit_values_read, values, "{stats:?}");
+        stats
     };
-    let (none, stats) = settled(0);
-    assert_eq!(none, 0);
+    let none = served(0);
+    assert_eq!(settled(&none), 0);
+    assert_every_row_is_accounted_for(&none);
     // The Device is asked about all rows of a pass at once.
-    let asked = stats.selection_attempts;
-    let (first, stats) = settled(1);
-    assert!(first >= 4, "{first} rows");
-    assert_eq!(stats.selection_attempts, asked);
-    let (all, stats) = settled(3);
-    assert!(all > 2 * first, "{all} rows, {first} with one a pass");
-    assert_eq!((stats.selection_attempts, all), (asked, asked));
+    let first = served(1);
+    // The row it settled came to the host with the others: as many did as when
+    // none is settled.
+    assert!(settled(&first) >= 4, "{first:?}");
+    assert_eq!(first.selection_attempts, none.selection_attempts);
+    assert_eq!(first.full_row_readbacks, none.full_row_readbacks);
+    let all = served(3);
+    assert!(settled(&all) > 2 * settled(&first), "{all:?}, {first:?}");
+    assert_eq!(all.selection_attempts, none.selection_attempts);
+    assert_eq!(all.selection_attempts, settled(&all));
+    assert_every_row_is_accounted_for(&all);
 }
 
 /// A session that needs its whole row brings all of them to the host: the

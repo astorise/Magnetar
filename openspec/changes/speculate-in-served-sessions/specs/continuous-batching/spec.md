@@ -24,12 +24,18 @@ Runtime SHALL accept a served request that asks for speculation, and SHALL give 
 
 ### Requirement: Speculation Costs No Served Answer
 
-A verification pass that fails SHALL leave the session at its committed tokens, and the session SHALL go on without drafts and report why. A model that verifies no drafts SHALL serve the request without them and report it. Tokens verified and not delivered yet SHALL be refused by a Kernel revocation as a token awaiting its commit is, and SHALL be left out of the result of a cancelled session.
+A verification pass that fails SHALL leave the session at its committed tokens, and the session SHALL go on without drafts and report why. An error in the selection or in the commit of a token SHALL end the session, as it does without speculation. A model that verifies no drafts, a recurrent one among them, SHALL serve the request without them and report it. Tokens verified and not delivered yet SHALL be refused by a Kernel revocation as a token awaiting its commit is, and SHALL be left out of the result of a cancelled session.
 
 #### Scenario: A pass fails
 
 - **GIVEN** a served session that speculates
 - **WHEN** its verification pass fails
+- **THEN** its answer is the one it gives without speculation, and its result carries a diagnostic
+
+#### Scenario: A recurrent model is asked to speculate
+
+- **GIVEN** a model that keeps recurrent state
+- **WHEN** a served request asks for speculation
 - **THEN** its answer is the one it gives without speculation, and its result carries a diagnostic
 
 #### Scenario: A session is cancelled with tokens ahead

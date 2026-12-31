@@ -27,7 +27,18 @@ The search compares the same keys as before, so ties go to the same column. Test
 
 ## Measurement
 
-MEASURE
+`Qwen2.5-0.5B-Instruct` through Magnetar-server on one RTX 3060, clients that ask one question after the other and whose tokens are drawn, 25 s for each number of clients. One job ran both versions three times each, in the order before, after, after, before, before, after ([run 52915214280](https://github.com/astorise/Magnetar/actions/runs/52915214280)). Before asks for each row by itself, with the CUDA Provider at 7c456f3; after is this change with the CUDA Provider at a704367.
+
+| Clients | Tokens per second, before | After | Change of the mean |
+| --- | --- | --- | --- |
+| 1 | 227.1, 226.8, 226.5 | 227.2, 226.9, 226.6 | none |
+| 2 | 374.0, 372.5, 373.0 | 374.4, 374.0, 373.6 | +0.2 % |
+| 4 | 603.3, 597.9, 594.5 | 608.0, 604.1, 605.3 | +1.2 % |
+| 8 | 655.8, 650.7, 660.7 | 660.5, 661.5, 666.3 | +1.1 % |
+
+The gain is small, and at eight clients it is close to the spread between two turns. The time the host waits for a pass and its tokens tells it better (median, three turns): 4.24 to 4.26 ms before and 4.20 to 4.21 ms after at four clients, 6.55 to 6.58 ms and 6.44 to 6.47 ms at eight. So one more round trip costs about 0.015 ms once the pass has ended, far less than what the drawn step of a session alone let expect. It is below the 10 % that decision A3 asks of an optimization. This one costs no quality and no memory, and rows with a constraint build on it (`mask-rows-on-the-device`).
+
+The 24 greedy answers asked before the load, four at a time, are the same in the six turns.
 
 ## Risks
 

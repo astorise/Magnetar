@@ -29,7 +29,9 @@ const CANDIDATE_LIMIT: u32 = 16_384;
 /// settled_candidate_selections == decode_steps` holds; a multi-pass
 /// prefill (a history chunk or a chunked prefill) materializes one row per
 /// pass, counted where each pass materializes it, so its read-backs exceed
-/// its step count by one row per pass after the first.
+/// its step count by one row per pass after the first. A pass that several
+/// sessions share brings the rows of all of them to the host as soon as one is
+/// not settled, those of the settled steps included.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceSelectionStats {
     /// Steps that reached the logits decision since the counters were last
@@ -46,8 +48,9 @@ pub struct DeviceSelectionStats {
     pub settled_candidate_selections: u64,
     /// Logit rows read back to the host in full: one per step that no
     /// selection settled (whether none was attempted -- per-node and
-    /// capture steps -- or the attempt did not settle), and one per pass
-    /// of a multi-pass prefill, whose every pass materializes its own row.
+    /// capture steps -- or the attempt did not settle), one per pass of a
+    /// multi-pass prefill, whose every pass materializes its own row, and all
+    /// the rows of a shared pass with a step that no selection settled.
     pub full_row_readbacks: u64,
     /// The logit values those read-backs brought to the host.
     pub logit_values_read: u64,
