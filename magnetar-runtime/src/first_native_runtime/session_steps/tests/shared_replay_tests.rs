@@ -265,8 +265,7 @@ fn a_pass_that_stops_half_way_costs_no_session() {
                 [PerNode; 3]
             } else {
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut sessions: Vec<_> = groups.sessions.iter_mut().collect();
-                    groups.model.step_decode_together(&mut sessions)
+                    (groups.model).step_decode_together(rows(groups.sessions.iter_mut()))
                 }));
                 match ran {
                     Ok(ran) => assert!(
