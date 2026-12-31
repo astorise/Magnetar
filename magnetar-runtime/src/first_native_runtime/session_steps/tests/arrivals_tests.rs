@@ -1160,3 +1160,52 @@ fn a_failed_pass_costs_no_answer() {
         "tried once: {left} lone steps left"
     );
 }
+
+/// The stores of as many sessions as a pass takes are kept for those that come
+/// later, and so is each recording that names them: of the passes, and of the
+/// prompts, whose captures leave one another's inputs alone.
+#[test]
+fn what_a_full_pass_recorded_outlives_its_sessions() {
+    let (mut model, executor) = model_on_a_device();
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    let most = model.sessions_per_pass().expect("the model shares passes");
+    let policy = ServingPolicy {
+        max_step_tokens: 32 * most,
+        max_active_sessions: most,
+        kv_capacity_tokens: 32 * most,
+        ..whole_prompts()
+    };
+    let mut captured = Vec::new();
+    for _ in 0..4 {
+        let mut serving = model.serve(policy.clone()).expect("a valid policy");
+        for _ in 0..most {
+            (serving.submit(request("abcdefgh", 8), None, QosProfile::Interactive))
+                .expect("submitted");
+        }
+        Served::default().finish(&mut serving);
+        assert_eq!(serving.executor.shared_passes, 7);
+        drop(serving);
+        captured.push(executor.counts().0);
+    }
+    // The pass at once; the prompt of each store at its second session.
+    let all = 1 + most as u64;
+    assert_eq!(captured, [1, all, all, all]);
+
+    // What names a set goes with it, the inputs of its recordings too.
+    let of_a_set = |model: &ProductionLoadedModel| {
+        let owner = |held: &MemoryAllocation| match &held.request.owner {
+            MemoryAllocationOwner::Session(owner) if owner.starts_with("decode") => {
+                Some(owner.clone())
+            }
+            _ => None,
+        };
+        (model.runtime.memory().allocations())
+            .filter(|held| held.state == MemoryAllocationState::Active)
+            .filter_map(owner)
+            .collect::<BTreeSet<_>>()
+    };
+    drop(alone(&mut model, request("abcdefgh", 8)));
+    assert_eq!(of_a_set(&model).len(), most + 1, "{:?}", of_a_set(&model));
+    assert!(model.release_free_kv_sets());
+    assert_eq!(of_a_set(&model), BTreeSet::new());
+}

@@ -32,6 +32,9 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     /// Decode steps recorded for pooled store sets, which outlive their
     /// requests (`reuse-decode-captures-across-requests`).
     pub(in crate::first_native_runtime) pooled_decodes: Mutex<PooledDecodeRecordings>,
+    /// The inputs that the recordings over each pooled store set read, to be
+    /// released with it: the Memory Manager lists no tensor for them.
+    set_inputs: Mutex<BTreeMap<u64, BTreeSet<TensorResourceId>>>,
     /// Decode passes of several sessions (`decode-sessions-in-one-pass`).
     pub(super) shared_passes: Mutex<SharedPasses>,
     /// Decode programs (`compile-decode-programs-at-load`), by KV state key.
@@ -121,9 +124,17 @@ pub(super) fn stable_digest(text: &str) -> u64 {
     })
 }
 
-/// What every decode namespace of pooled store set `set` starts with.
+/// What every namespace of pooled store set `set` starts with.
 pub(in crate::first_native_runtime) fn pooled_decode_set_prefix(set: u64) -> String {
     format!("decode{set}-")
+}
+
+/// The namespace of the inputs of the prefill of `bucket` rows recorded over
+/// pooled store set `set`. Each recording has its own: writing an input anew
+/// replaces its buffer, and the capture of one set would undo those of the
+/// others.
+pub(in crate::first_native_runtime) fn recorded_prefill_namespace(set: u64, bucket: u64) -> String {
+    format!("{}prefill{bucket}", pooled_decode_set_prefix(set))
 }
 
 /// Where a recorded step (a bucketed prefill, or a pooled set's decode
@@ -174,6 +185,7 @@ impl Default for StepReplayState {
                     .unwrap_or(super::super::prefill_buckets::DEFAULT_PREFILL_INTERMEDIATE_BYTES),
             ),
             pooled_decodes: Mutex::default(),
+            set_inputs: Mutex::default(),
             shared_passes: Mutex::default(),
             program_enabled: std::sync::atomic::AtomicBool::new(
                 std::env::var("MAGNETAR_DECODE_PROGRAM").as_deref() != Ok("0"),
@@ -357,6 +369,24 @@ impl StepReplay {
         for step in released {
             step.executor.release_step_capture(&step.capture);
         }
+    }
+
+    /// Releases `input` with pooled store set `set`.
+    pub(in crate::first_native_runtime) fn keep_input_with_set(
+        &self,
+        set: u64,
+        input: TensorResourceId,
+    ) {
+        if let Ok(mut inputs) = self.0.set_inputs.lock() {
+            inputs.entry(set).or_default().insert(input);
+        }
+    }
+
+    /// The inputs to release with pooled store set `set`, forgotten here.
+    pub(super) fn take_set_inputs(&self, set: u64) -> BTreeSet<TensorResourceId> {
+        (self.0.set_inputs.lock().ok())
+            .and_then(|mut inputs| inputs.remove(&set))
+            .unwrap_or_default()
     }
 
     /// Bounds what every bucket namespace's intermediates hold together.

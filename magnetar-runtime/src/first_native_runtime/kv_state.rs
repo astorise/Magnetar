@@ -657,6 +657,8 @@ impl E2eRuntimeModelExecutionEngine {
                 false
             }
         };
+        let input = decode_input_resource(&namespace);
+        (self.step_replay).keep_input_with_set(key.1, input.clone());
         if capture {
             let captured = self.capture_step(
                 runtime,
@@ -666,7 +668,7 @@ impl E2eRuntimeModelExecutionEngine {
                     memo: &graphs.decode_memo,
                     inputs: vec![(
                         TensorEdgeId::new("input.token_ids"),
-                        decode_input_resource(&namespace),
+                        input,
                         ids_tensor.clone(),
                     )],
                     input_owner: MemoryAllocationOwner::Session(namespace.clone()),
