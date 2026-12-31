@@ -203,6 +203,21 @@ fn a_pass_at_the_end_of_the_stores_runs_its_own_rows() {
     assert_eq!(verified.verify(3, 0), PerNode);
 }
 
+/// The recordings of a session hold no more memory together than they may: the
+/// oldest is given up for the latest, whatever each session has.
+#[test]
+fn the_recordings_of_a_session_stay_within_their_memory() {
+    let mut verified = Verified::of(MAX_NEW);
+    let replay = verified.model.step_replay.clone();
+    replay.set_prefill_intermediate_bytes(1);
+    for drafts in [1, 2] {
+        let ran = [0; 3].map(|accepted| verified.verify(drafts, accepted));
+        assert_eq!(ran, [PerNode, Captured, Replayed], "{drafts} drafts");
+        assert_eq!(verified.recordings(), 1);
+    }
+    assert_eq!(verified.verify(1, 0), PerNode, "the oldest was given up");
+}
+
 /// So does one whose recorded number of rows goes past the positions of the
 /// model, in stores with room for more.
 #[test]

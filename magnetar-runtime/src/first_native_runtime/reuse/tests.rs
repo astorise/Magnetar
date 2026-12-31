@@ -1561,6 +1561,41 @@ fn eos_stop_returns_the_loops_tokens_on_every_route_with_either_output_policy() 
     }
 }
 
+/// A pass may check the end of the answer among its guesses, and right guesses
+/// after it: the answer stops there all the same.
+#[test]
+fn an_end_of_sequence_among_right_guesses_ends_the_answer() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, 6);
+    for (output, kept) in [(EosOutputPolicy::Exclude, 2), (EosOutputPolicy::Include, 3)] {
+        let mut checked = Vec::new();
+        let run = model
+            .generate_tokens_by_steps(
+                &tokens,
+                &GenerationParameters::greedy(),
+                6,
+                None,
+                &speculative(4),
+                EosStop {
+                    ids: &expected[2..3],
+                    output,
+                },
+                &mut |history, most| {
+                    let next = &expected[history.len() - tokens.len()..];
+                    checked.push(next[..most.min(next.len())].to_vec());
+                    checked.last().cloned().unwrap_or_default()
+                },
+                &mut |_| false,
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .expect("speculative generation runs");
+        assert_eq!(checked, [expected[1..5].to_vec()], "one pass checks it");
+        assert_eq!(run.tokens, expected[..kept], "{output:?}");
+        assert_eq!(run.finish_reason, FinishReason::EosToken, "{output:?}");
+    }
+}
+
 #[test]
 fn a_consumer_break_inside_a_verified_batch_returns_only_the_delivered_tokens() {
     let mut model = loaded_model();

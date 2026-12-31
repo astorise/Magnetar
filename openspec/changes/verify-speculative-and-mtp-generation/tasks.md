@@ -41,6 +41,8 @@ Ticked: 2.4. This replaces what the sections below say of it and of 2.5.
 - The steps without drafts read their logits back to the host, where the generation loop selects on the Device. They now select as the loop does.
 - The CPU figures of the guide are those of [run 52845855782](https://github.com/astorise/Magnetar/actions/runs/52845855782), which builds `83e47781` with the CPU Provider pinned here. The counts of right drafts come from the same table.
 
+- The recordings of a session's passes are bounded in number, and in memory with those of the groups of sessions (`decode-sessions-in-one-pass`, D8). `an_end_of_sequence_among_right_guesses_ends_the_answer` has the end of the answer among the guesses of a pass.
+
 Not ticked, with reasons:
 - 2.3: a Model Instance has no default.
 - 2.5: its test on CUDA has not run on this code. A cancelled pass leaves the committed rows bit for bit: `a_cancelled_verify_pass_leaves_the_committed_rows_as_they_were`.
