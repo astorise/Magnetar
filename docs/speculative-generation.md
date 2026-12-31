@@ -114,6 +114,9 @@ whose requests cannot share a pass, each one guesses.
 
 What such a pass verified comes out one token per step.
 
+A model with recurrent state verifies no guess. `generate` refuses the request.
+A served one is answered without guesses, and its result says so.
+
 Through a service on an RTX 3060, up to 7 guesses take the rewriting of a Python
 class from 227 to 325 tokens per second, but cost 12 % on a list turned into
 JSON, 8 % on a story and 19 % on four requests at once, because each request
