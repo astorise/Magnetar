@@ -32,7 +32,8 @@
 - `ProviderExecutionApi::select_rows` asks a Provider for the tokens, or the
   sampling candidates, of several rows of the logits together. It has a default
   that asks for them one after the other, so no implementation breaks. The rows
-  of a shared pass are selected this way.
+  of a shared pass are selected this way. A row can name the columns it allows;
+  the default does not answer for such a row.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
@@ -45,6 +46,13 @@
 
 ### Changed
 
+- Breaking: `SamplingRequest::allowed_token_mask` is an `AllowedTokens`, one bit
+  for each candidate, instead of a `Vec<bool>`. Migration:
+  `Some(mask.into_iter().collect())`.
+- A request with an output constraint, a mask or a list of allowed tokens has
+  its token selected on the Device where the Provider reads which tokens are
+  allowed. A constrained session no longer brings the logits of the sessions
+  that share its passes to the host.
 - `ProductionServing::submit` accepts requests that speculate, which it refused.
   A served session verifies drafts while it is the only one that decodes, or
   where the sessions of the model cannot share a pass. Its answer is the one it

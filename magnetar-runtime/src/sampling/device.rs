@@ -57,6 +57,10 @@ pub struct DeviceSelectionStats {
 /// the loaded model that reports them.
 pub(crate) type SharedDeviceSelectionStats = std::sync::Arc<std::sync::Mutex<DeviceSelectionStats>>;
 
+/// Up to this many allowed columns, the Provider returns all of them: no cut
+/// has to tell what was left out.
+const FEW_COLUMNS: usize = 256;
+
 /// How far below the maximum the Provider looks, in units of the scaled
 /// scores, for a request that draws: past [`TOP_P_HEAD_BOUND`], beyond which a
 /// candidate no longer counts in top-p's denominator.
@@ -69,6 +73,7 @@ pub(crate) enum DeviceSelectionPlan<'a> {
     Greedy {
         excluded: Vec<std::ops::Range<u64>>,
         temperature: f32,
+        allowed: Option<AllowedTokens>,
         columns: u64,
         /// The model's counters, when the plan was built to count them.
         stats: Option<SharedDeviceSelectionStats>,
@@ -77,6 +82,10 @@ pub(crate) enum DeviceSelectionPlan<'a> {
     Candidates {
         sampling: &'a SamplingRequest,
         request: SamplingCandidateRequest,
+        allowed: Option<AllowedTokens>,
+        /// How many columns are eligible, when the Provider is asked for all
+        /// of them.
+        every: Option<usize>,
         columns: u64,
         /// The model's counters, when the plan was built to count them.
         stats: Option<SharedDeviceSelectionStats>,
@@ -100,36 +109,56 @@ impl DeviceSelectionPlan<'_> {
             Self::Greedy {
                 excluded,
                 temperature,
+                allowed,
                 ..
             } => RowSelectionRequest::Greedy {
                 excluded,
                 temperature: *temperature,
+                allowed: allowed.as_ref().map(AllowedTokens::words),
             },
-            Self::Candidates { request, .. } => RowSelectionRequest::Candidates(request),
+            Self::Candidates {
+                request, allowed, ..
+            } => RowSelectionRequest::Candidates {
+                request,
+                allowed: allowed.as_ref().map(AllowedTokens::words),
+            },
         }
     }
 
     /// What `answer` settles. An answer that breaks the contract settles
     /// nothing: the host downloads the row instead.
-    fn settle(&self, answer: &RowSelection) -> Option<DeviceSelection> {
+    pub(super) fn settle(&self, answer: &RowSelection) -> Option<DeviceSelection> {
         match (self, answer) {
             (
                 Self::Greedy {
-                    excluded, columns, ..
+                    excluded,
+                    allowed,
+                    columns,
+                    ..
                 },
                 RowSelection::Column(column),
-            ) => column_conforms(*column, excluded, *columns)
+            ) => column_conforms(*column, excluded, allowed.as_ref(), *columns)
                 .then_some(DeviceSelection::Column(*column)),
             (
                 Self::Candidates {
                     sampling,
                     request,
+                    allowed,
+                    every,
                     columns,
                     ..
                 },
                 RowSelection::Candidates(returned),
-            ) => answer_conforms(returned, &request.excluded, *columns)
-                .then(|| candidates_after_cuts(sampling, returned))?
+            ) => answer_conforms(returned, &request.excluded, allowed.as_ref(), *columns)
+                .then(|| {
+                    // A column it did not return has no finite score, and the
+                    // host says what that means.
+                    let complete = match every {
+                        Some(every) => (returned.scores.len() == *every).then_some(true),
+                        None => Some(false),
+                    };
+                    candidates_after_cuts(sampling, returned, complete?)
+                })?
                 .map(DeviceSelection::Candidates),
             _ => None,
         }
@@ -215,6 +244,7 @@ pub(crate) fn device_selection_plan(
         return Some(DeviceSelectionPlan::Greedy {
             excluded,
             temperature,
+            allowed: allowed_columns(request, columns)?,
             columns: columns as u64,
             stats: None,
         });
@@ -223,11 +253,6 @@ pub(crate) fn device_selection_plan(
     let greedy = is_greedy(parameters);
     if !request.policy.allow_provider_assisted
         || !request.processors.is_empty()
-        || request.allowed_token_mask.is_some()
-        || parameters.allowed_token_ids.is_some()
-        // A probability over every candidate, or a draw no cut bounds.
-        || (greedy && request.policy.allow_probability_metadata)
-        || (!greedy && parameters.top_k.is_none() && parameters.top_p.is_none())
         || validate_temperature(request).is_err()
         || validate_as_sized(request, columns).is_err()
     {
@@ -237,7 +262,18 @@ pub(crate) fn device_selection_plan(
     // A token id is then carried by one column.
     start.checked_add(u32::try_from(columns).ok()?)?;
     let excluded = excluded_candidate_positions(request, columns).ok()?;
-    let always = if penalties_enabled(parameters) {
+    let allowed = allowed_columns(request, columns)?;
+    let every = (allowed.as_ref()).and_then(|allowed| few_eligible(allowed, &excluded));
+    // A probability over every candidate, or a draw no cut bounds.
+    let whole = if greedy {
+        request.policy.allow_probability_metadata
+    } else {
+        parameters.top_k.is_none() && parameters.top_p.is_none()
+    };
+    if every.map_or(whole, |every| every == 0) {
+        return None;
+    }
+    let always = if penalties_enabled(parameters) && every.is_none() {
         request
             .token_history
             .iter()
@@ -254,10 +290,10 @@ pub(crate) fn device_selection_plan(
     } else {
         parameters.temperature
     };
-    let margin = if greedy {
-        unit
-    } else {
-        STOCHASTIC_MARGIN * unit
+    let margin = match (every, greedy) {
+        (Some(_), _) => f32::MAX,
+        (None, true) => unit,
+        (None, false) => STOCHASTIC_MARGIN * unit,
     };
     margin.is_finite().then(|| DeviceSelectionPlan::Candidates {
         sampling: request,
@@ -270,8 +306,48 @@ pub(crate) fn device_selection_plan(
             margin,
             limit: CANDIDATE_LIMIT,
         },
+        allowed,
+        every,
         columns: columns as u64,
         stats: None,
+    })
+}
+
+/// The columns, of `columns`, that `request` may choose from by its mask and
+/// its list of allowed tokens: `Some(None)` when it has neither. `None` when
+/// they are not of this row.
+fn allowed_columns(request: &SamplingRequest, columns: usize) -> Option<Option<AllowedTokens>> {
+    let mask = request.allowed_token_mask.as_ref();
+    if mask.is_some_and(|mask| mask.len() != columns) {
+        return None;
+    }
+    let Some(tokens) = &request.parameters.allowed_token_ids else {
+        return Some(mask.cloned());
+    };
+    let start = request.tokenizer.as_ref()?.token_id_range.start;
+    let mut words = vec![0_u64; columns.div_ceil(64)];
+    for token in tokens {
+        let column = token.checked_sub(start)? as usize;
+        if mask.is_none_or(|mask| mask.contains(column)) {
+            *words.get_mut(column / 64)? |= 1 << (column % 64);
+        }
+    }
+    AllowedTokens::from_words(words, columns).map(Some)
+}
+
+/// How many columns of `allowed` are not `excluded`, when it allows so few that
+/// a Provider can return them all.
+fn few_eligible(allowed: &AllowedTokens, excluded: &[std::ops::Range<usize>]) -> Option<usize> {
+    let count: u32 = allowed.words().iter().map(|word| word.count_ones()).sum();
+    (count as usize <= FEW_COLUMNS).then(|| {
+        (allowed.words().iter().enumerate())
+            .flat_map(|(at, word)| {
+                (0..64)
+                    .filter(move |bit| word & (1 << bit) != 0)
+                    .map(move |bit| 64 * at + bit)
+            })
+            .filter(|column| !excluded.iter().any(|range| range.contains(column)))
+            .count()
     })
 }
 
@@ -287,18 +363,26 @@ pub(crate) fn device_selection_plan_counted(
 }
 
 /// Whether `column` is a column of a row of `columns` values that `excluded`
-/// does not rule out.
-fn column_conforms(column: u64, excluded: &[std::ops::Range<u64>], columns: u64) -> bool {
-    column < columns && !excluded.iter().any(|range| range.contains(&column))
+/// does not rule out and `allowed` allows.
+fn column_conforms(
+    column: u64,
+    excluded: &[std::ops::Range<u64>],
+    allowed: Option<&AllowedTokens>,
+    columns: u64,
+) -> bool {
+    column < columns
+        && !excluded.iter().any(|range| range.contains(&column))
+        && allowed.is_none_or(|allowed| allowed.contains(column as usize))
 }
 
 /// Whether a Provider's `returned` answer is well formed for a row of
 /// `columns` values with the `excluded` columns ruled out: columns strictly
-/// ascending (so distinct), each below `columns`, none excluded, and each
-/// score finite. Anything else is declined, as every other unusable answer.
+/// ascending (so distinct), each below `columns`, none excluded, all allowed,
+/// and each score finite. Anything else is declined, as every other unusable answer.
 fn answer_conforms(
     returned: &SamplingCandidates,
     excluded: &[std::ops::Range<u64>],
+    allowed: Option<&AllowedTokens>,
     columns: u64,
 ) -> bool {
     let mut previous: Option<u64> = None;
@@ -306,10 +390,7 @@ fn answer_conforms(
         let column = u64::from(column);
         let ascending = previous.is_none_or(|before| column > before);
         previous = Some(column);
-        ascending
-            && column < columns
-            && score.is_finite()
-            && !excluded.iter().any(|range| range.contains(&column))
+        ascending && score.is_finite() && column_conforms(column, excluded, allowed, columns)
     })
 }
 
@@ -330,10 +411,12 @@ pub(super) fn validate_as_sized(
 
 /// Applies `sampling`'s penalties, temperature and cuts to the candidates a
 /// Provider returned. `None` when they do not settle the result: a column left
-/// out could be among the k best, or in the nucleus or its denominator.
+/// out could be among the k best, or in the nucleus or its denominator. None is
+/// left out when they are `complete`.
 pub(super) fn candidates_after_cuts(
     sampling: &SamplingRequest,
     returned: &SamplingCandidates,
+    complete: bool,
 ) -> Option<Vec<Candidate>> {
     let parameters = &sampling.parameters;
     let start = sampling.tokenizer.as_ref()?.token_id_range.start;
@@ -362,7 +445,7 @@ pub(super) fn candidates_after_cuts(
     } else {
         returned.cut / parameters.temperature
     };
-    if !cut.is_finite()
+    if (!complete && !cut.is_finite())
         || candidates
             .iter()
             .any(|candidate| !candidate.score.is_finite())
@@ -373,17 +456,19 @@ pub(super) fn candidates_after_cuts(
         .iter()
         .filter(|candidate| candidate.score > cut)
         .count();
-    if above == 0 {
+    if !complete && above == 0 {
         return None;
     }
-    if is_greedy(parameters) {
+    // The cuts leave the best candidate: they only change its probability, which
+    // is asked for when none is left out.
+    if is_greedy(parameters) && !complete {
         return Some(candidates);
     }
-    if let Some(top_k) = parameters.top_k {
-        if above < top_k as usize {
+    if complete || parameters.top_k.is_some() {
+        if !complete && above < parameters.top_k? as usize {
             return None;
         }
-        apply_top_k(Some(top_k), &mut candidates);
+        apply_top_k(parameters.top_k, &mut candidates);
         candidates.retain(|candidate| candidate.eligible);
         // The k best are all here: top-p reads nothing else.
         apply_top_p(parameters.top_p, &mut candidates).ok()?;

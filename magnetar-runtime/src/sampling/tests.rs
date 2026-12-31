@@ -1031,9 +1031,11 @@ use magnetar_provider_api::provider_api::{
 fn provider_candidates(
     scores: &[f32],
     request: &SamplingCandidateRequest,
+    allowed: Option<&AllowedTokens>,
 ) -> Option<SamplingCandidates> {
     let eligible = |column: usize| {
         scores[column].is_finite()
+            && allowed.is_none_or(|allowed| allowed.contains(column))
             && !request
                 .excluded
                 .iter()
@@ -1056,8 +1058,26 @@ fn provider_candidates(
     (counted <= request.limit as usize).then_some(SamplingCandidates { cut, scores: kept })
 }
 
-/// The result of `request` from Device candidates; `None` where the row is
-/// downloaded.
+/// What `ProviderExecutionApi::select_greedy_column` specifies, over host
+/// scores.
+fn provider_column(
+    scores: &[f32],
+    excluded: &[std::ops::Range<u64>],
+    temperature: f32,
+    allowed: Option<&AllowedTokens>,
+) -> Option<u64> {
+    let unit = if temperature == 0.0 { 1.0 } else { temperature };
+    (0..scores.len() as u64)
+        .filter(|column| !excluded.iter().any(|range| range.contains(column)))
+        .filter(|column| allowed.is_none_or(|allowed| allowed.contains(*column as usize)))
+        .filter(|column| scores[*column as usize].is_finite())
+        .map(|column| (scores[column as usize] / unit, column))
+        .reduce(|best, other| if other.0 > best.0 { other } else { best })
+        .map(|(_, column)| column)
+}
+
+/// The result of `request` from what the Device answers; `None` where the row
+/// is downloaded.
 fn device_outcome(request: &SamplingRequest) -> Option<Result<SamplingResult, SamplingError>> {
     let Some(LogitsReference::HostScores(scores)) = &request.logits else {
         panic!("host scores");
@@ -1066,26 +1086,30 @@ fn device_outcome(request: &SamplingRequest) -> Option<Result<SamplingResult, Sa
     without_logits.logits = Some(LogitsReference::HostScores(Vec::new()));
     without_logits.vocabulary_size = 0;
     let plan = device_selection_plan(&without_logits, scores.len())?;
-    let DeviceSelectionPlan::Candidates {
-        sampling,
-        request: asked,
-        ..
-    } = plan
-    else {
-        return None;
+    let answer = match &plan {
+        DeviceSelectionPlan::Greedy {
+            excluded,
+            temperature,
+            allowed,
+            ..
+        } => RowSelection::Column(provider_column(
+            scores,
+            excluded,
+            *temperature,
+            allowed.as_ref(),
+        )?),
+        DeviceSelectionPlan::Candidates {
+            request, allowed, ..
+        } => RowSelection::Candidates(provider_candidates(scores, request, allowed.as_ref())?),
     };
-    let returned = provider_candidates(scores, &asked)?;
-    let kept = candidates_after_cuts(sampling, &returned)?;
-    Some(device_selection_result(
-        sampling,
-        &DeviceSelection::Candidates(kept),
-    ))
+    let selection = plan.settle(&answer)?;
+    Some(device_selection_result(&without_logits, &selection))
 }
 
 #[test]
 fn device_candidates_give_the_whole_rows_result_bit_for_bit() {
     let mut rng = Rng(0xd371_ce5e);
-    let (mut drawn, mut greedy, mut penalized) = (0, 0, 0);
+    let (mut drawn, mut greedy, mut penalized, mut masked) = (0, 0, 0, 0);
     for round in 0..24_000 {
         let request = random_request(&mut rng, round);
         let Some(actual) = device_outcome(&request) else {
@@ -1101,7 +1125,10 @@ fn device_candidates_give_the_whole_rows_result_bit_for_bit() {
             _ => greedy += 1,
         }
         penalized += usize::from(penalties_enabled(&request.parameters));
+        let ids = &request.parameters.allowed_token_ids;
+        masked += usize::from(request.allowed_token_mask.is_some() || ids.is_some());
     }
+    assert!(masked > 1_000, "{masked} that allow some tokens only");
     assert!(drawn > 1_500, "{drawn} drawn");
     assert!(greedy > 150, "{greedy} greedy with penalties or cuts");
     assert!(penalized > 1_500, "{penalized} penalized");
@@ -1140,7 +1167,7 @@ fn a_peaked_row_is_settled_by_few_device_candidates() {
         else {
             panic!("a request with cuts is offered to the Provider");
         };
-        let returned = provider_candidates(&scores, &asked).expect("few candidates");
+        let returned = provider_candidates(&scores, &asked, None).expect("few candidates");
         assert!(returned.scores.len() < columns / 10, "round {round}");
         let actual = device_outcome(&request).expect("the candidates settle the step");
         assert_same_outcome(
@@ -1174,13 +1201,112 @@ fn a_score_the_temperature_brings_down_to_the_cut_settles_nothing() {
         cut,
         scores: vec![(5, score)],
     };
-    assert_eq!(candidates_after_cuts(&request, &returned(next)), None);
-    let kept = candidates_after_cuts(&request, &returned(cut + 1.0)).expect("clear of the cut");
+    assert_eq!(
+        candidates_after_cuts(&request, &returned(next), false),
+        None
+    );
+    let kept =
+        candidates_after_cuts(&request, &returned(cut + 1.0), false).expect("clear of the cut");
     assert_eq!(kept.len(), 1);
     // The same for a greedy step.
     request.parameters.top_k = None;
     request.parameters.greedy = true;
-    assert_eq!(candidates_after_cuts(&request, &returned(next)), None);
+    assert_eq!(
+        candidates_after_cuts(&request, &returned(next), false),
+        None
+    );
+}
+
+/// When a request allows few tokens, the Device returns all of them: that
+/// settles any rule, also those over the whole row. When it allows more, they
+/// follow the cuts as a row without a mask does.
+#[test]
+fn the_tokens_a_mask_leaves_settle_the_step() {
+    let mut rng = Rng(0x3a5c_0f11);
+    let columns = 2_000_usize;
+    let mut settled = BTreeMap::new();
+    for round in 0..900 {
+        let scores: Vec<f32> = (0..columns)
+            .map(|_| (4.0 * normal(&mut rng)) as f32)
+            .collect();
+        let mut request = SamplingRequest::host_scores(
+            SamplingRequestId::new(format!("mask-{round}")).unwrap(),
+            scores,
+            bit_tokenizer(columns as u32, 0, false),
+        );
+        let allows = pick(&mut rng, &[1, 2, 9, 256, 257, 1_200, columns]);
+        let mut allowed = vec![false; columns];
+        while allowed.iter().filter(|allowed| **allowed).count() < allows {
+            allowed[(rng.next_u64() % columns as u64) as usize] = true;
+        }
+        request.allowed_token_mask = Some(allowed.iter().copied().collect());
+        let parameters = &mut request.parameters;
+        parameters.temperature = pick(&mut rng, &[0.0, 0.3, 0.7, 1.0]);
+        parameters.greedy = rng.next_u64().is_multiple_of(4);
+        parameters.top_k = pick(&mut rng, &[None, Some(1), Some(20)]);
+        parameters.top_p = pick(&mut rng, &[None, Some(0.8), Some(0.95)]);
+        parameters.repetition_penalty = pick(&mut rng, &[None, Some(1.1)]);
+        request.token_history = (0..200)
+            .map(|_| (rng.next_u64() % columns as u64) as u32)
+            .collect();
+        request.rng_seed = Some(round);
+        request.policy.allow_probability_metadata = rng.next_u64().is_multiple_of(2);
+        let expected = oracle_select_next_token(&request);
+        let (asked, given) = settled.entry(allows).or_insert((0, 0));
+        *asked += usize::from(expected.is_ok());
+        let Some(actual) = device_outcome(&request) else {
+            continue;
+        };
+        *given += 1;
+        assert_same_outcome(&actual, &expected, &format!("round {round}"));
+        let token = actual.expect("an accepted selection has a token");
+        assert!(allowed[token.selected_token_id as usize]);
+    }
+    for (allows, (asked, given)) in settled {
+        if allows <= 256 {
+            assert_eq!(given, asked, "{allows} allowed");
+        } else {
+            assert!(given > asked / 5, "{given} of {asked}, {allows} allowed");
+        }
+    }
+}
+
+/// A Provider that ignores the mask, or whose answer breaks it, decides
+/// nothing.
+#[test]
+fn an_answer_outside_the_mask_is_not_used() {
+    let (mut request, scores) = guarded_request();
+    let mut greedy = guarded_greedy_request();
+    let mask: AllowedTokens = (0..16).map(|column| column < 12).collect();
+    greedy.allowed_token_mask = Some(mask.clone());
+    let plan = device_selection_plan(&greedy, 16).expect("a greedy plan");
+    assert_eq!(plan.settle(&RowSelection::Column(12)), None);
+    let within = DeviceSelection::Column(11);
+    assert_eq!(plan.settle(&RowSelection::Column(11)), Some(within));
+
+    let ignoring = honest_answer(&request, &scores);
+    request.allowed_token_mask = Some(mask);
+    let plan = device_selection_plan(&request, 16).expect("a candidate plan");
+    assert_eq!(plan.settle(&RowSelection::Candidates(ignoring)), None);
+}
+
+/// The bits of a mask are those of the tokens, and no others.
+#[test]
+fn a_mask_holds_one_bit_a_token() {
+    let mask: AllowedTokens = (0..70).map(|token| token % 3 == 0).collect();
+    assert_eq!((mask.len(), mask.words().len()), (70, 2));
+    assert!((0..200).all(|token| mask.contains(token) == (token < 70 && token % 3 == 0)));
+    assert_eq!(AllowedTokens::from_words(mask.words(), 70), Some(mask));
+    for (words, len) in [
+        (&[1][..], 65),
+        (&[1, 1][..], 64),
+        (&[0, 64][..], 70),
+        (&[1][..], 0),
+    ] {
+        assert_eq!(AllowedTokens::from_words(words, len), None, "{len}");
+    }
+    assert!(AllowedTokens::from_words([], 0).is_some_and(|mask| mask.is_empty()));
+    assert!(AllowedTokens::from_words([u64::MAX, 63], 70).is_some());
 }
 
 /// Requests a few candidates cannot settle keep the whole row.
@@ -1197,11 +1323,11 @@ fn a_rule_over_the_whole_row_is_not_offered_to_the_device() {
         request
     };
     assert!(device_selection_plan(&base(), 16).is_some());
-    let refused: [fn(&mut SamplingRequest); 6] = [
+    let refused: [fn(&mut SamplingRequest); 5] = [
         |request| request.policy.allow_provider_assisted = false,
         |request| request.parameters.top_p = None,
-        |request| request.allowed_token_mask = Some(vec![true; 16]),
-        |request| request.parameters.allowed_token_ids = Some(vec![5]),
+        // A mask of another row.
+        |request| request.allowed_token_mask = Some([true; 15].into_iter().collect()),
         |request| request.parameters.temperature = f32::NAN,
         |request| {
             request.parameters.greedy = true;
@@ -1376,7 +1502,7 @@ fn honest_answer(request: &SamplingRequest, scores: &[f32]) -> SamplingCandidate
     let DeviceSelectionPlan::Candidates { request: asked, .. } = plan else {
         panic!("a drawn step with top-p is offered candidates");
     };
-    provider_candidates(scores, &asked).expect("an honest answer")
+    provider_candidates(scores, &asked, None).expect("an honest answer")
 }
 
 /// Runs the plan of `request` against a Provider that answers `answer`.

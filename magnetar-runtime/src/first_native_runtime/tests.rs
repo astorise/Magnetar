@@ -7053,6 +7053,74 @@ pub(super) struct RecordingCapture {
 }
 
 impl ReplayingExecutor {
+    /// The finite scores of a stored logits row that a request leaves, in
+    /// their columns' order. `None` for a row this Device does not select.
+    fn eligible(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        excluded: &[std::ops::Range<u64>],
+        allowed: Option<&[u64]>,
+    ) -> Option<Vec<(u32, f32)>> {
+        if !self.selects_row(row) {
+            return None;
+        }
+        self.wait();
+        let tensor = self.inner.read_tensor(logits)?;
+        let columns = *tensor.shape.last()? as usize;
+        let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];
+        let eligible = (scores.iter().enumerate())
+            .filter(|(column, score)| {
+                let excluded = (excluded.iter()).any(|range| range.contains(&(*column as u64)));
+                let allows = |words: &[u64]| words[column / 64] >> (column % 64) & 1 == 1;
+                score.is_finite() && !excluded && allowed.is_none_or(allows)
+            })
+            .map(|(column, score)| (column as u32, *score))
+            .collect();
+        Some(eligible)
+    }
+
+    /// An independent greedy selection over a stored logits row, as a Device
+    /// Provider would run it.
+    fn column_of(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        excluded: &[std::ops::Range<u64>],
+        temperature: f32,
+        allowed: Option<&[u64]>,
+    ) -> Option<u64> {
+        let eligible = self.eligible(logits, row, excluded, allowed)?;
+        self.greedy_selections.fetch_add(1, Ordering::SeqCst);
+        let unit = if temperature == 0.0 { 1.0 } else { temperature };
+        (eligible.into_iter())
+            .map(|(column, score)| (score / unit, u64::from(column)))
+            .reduce(|best, other| if other.0 > best.0 { other } else { best })
+            .map(|(_, column)| column)
+    }
+
+    /// The candidates of a stored logits row, as a Device Provider would
+    /// select them.
+    fn candidates_of(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+        allowed: Option<&[u64]>,
+    ) -> Option<SamplingCandidates> {
+        let eligible = self.eligible(logits, row, &request.excluded, allowed)?;
+        let maximum = (eligible.iter())
+            .filter(|(column, _)| !request.always.contains(column))
+            .map(|(_, score)| *score)
+            .reduce(f32::max)?;
+        let cut = maximum - request.margin;
+        self.candidate_selections.fetch_add(1, Ordering::SeqCst);
+        let scores = (eligible.into_iter())
+            .filter(|(column, score)| request.always.contains(column) || *score >= cut)
+            .collect();
+        Some(SamplingCandidates { cut, scores })
+    }
+
     /// Whether it selects a token over the logits row `row`.
     fn selects_row(&self, row: u64) -> bool {
         self.select_greedy.load(Ordering::SeqCst)
@@ -7665,8 +7733,6 @@ impl ProviderExecutionApi for ReplayingExecutor {
         self.assert_idle();
         self.state.lock().unwrap().captures.remove(id);
     }
-    /// An independent greedy selection over the stored logits row, as a
-    /// Device Provider would run it.
     fn select_greedy_column(
         &self,
         logits: &TensorResourceId,
@@ -7674,33 +7740,11 @@ impl ProviderExecutionApi for ReplayingExecutor {
         excluded: &[std::ops::Range<u64>],
         temperature: f32,
     ) -> Option<u64> {
-        if !self.selects_row(row) {
-            return None;
-        }
-        self.wait();
-        let tensor = self.inner.read_tensor(logits)?;
-        let columns = *tensor.shape.last()? as usize;
-        let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];
-        let mut best: Option<(f32, u64)> = None;
-        for (column, &score) in scores.iter().enumerate() {
-            let column = column as u64;
-            if !score.is_finite() || excluded.iter().any(|range| range.contains(&column)) {
-                continue;
-            }
-            let score = if temperature == 0.0 {
-                score
-            } else {
-                score / temperature
-            };
-            if best.is_none_or(|(value, _)| score > value) {
-                best = Some((score, column));
-            }
-        }
-        self.greedy_selections.fetch_add(1, Ordering::SeqCst);
-        best.map(|(_, column)| column)
+        self.column_of(logits, row, excluded, temperature, None)
     }
     /// Counts the calls and answers each row in turn, up to the first without
-    /// an answer.
+    /// an answer. A row whose request allows some columns only is answered from
+    /// logits without the others.
     fn select_rows(
         &self,
         logits: &TensorResourceId,
@@ -7712,53 +7756,23 @@ impl ProviderExecutionApi for ReplayingExecutor {
                 RowSelectionRequest::Greedy {
                     excluded,
                     temperature,
+                    allowed,
                 } => self
-                    .select_greedy_column(logits, row, excluded, temperature)
+                    .column_of(logits, row, excluded, temperature, allowed)
                     .map(RowSelection::Column),
-                RowSelectionRequest::Candidates(request) => self
-                    .select_sampling_candidates(logits, row, request)
+                RowSelectionRequest::Candidates { request, allowed } => self
+                    .candidates_of(logits, row, request, allowed)
                     .map(RowSelection::Candidates),
             })
             .collect()
     }
-    /// The candidates over the stored logits row, as a Device Provider would
-    /// select them.
     fn select_sampling_candidates(
         &self,
         logits: &TensorResourceId,
         row: u64,
         request: &SamplingCandidateRequest,
     ) -> Option<SamplingCandidates> {
-        if !self.selects_row(row) {
-            return None;
-        }
-        self.wait();
-        let tensor = self.inner.read_tensor(logits)?;
-        let columns = *tensor.shape.last()? as usize;
-        let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];
-        let eligible: Vec<(u32, f32)> = scores
-            .iter()
-            .enumerate()
-            .filter(|(column, score)| {
-                let column = *column as u64;
-                score.is_finite() && !request.excluded.iter().any(|range| range.contains(&column))
-            })
-            .map(|(column, score)| (column as u32, *score))
-            .collect();
-        let maximum = eligible
-            .iter()
-            .filter(|(column, _)| !request.always.contains(column))
-            .map(|(_, score)| *score)
-            .reduce(f32::max)?;
-        let cut = maximum - request.margin;
-        self.candidate_selections.fetch_add(1, Ordering::SeqCst);
-        Some(SamplingCandidates {
-            cut,
-            scores: eligible
-                .into_iter()
-                .filter(|(column, score)| request.always.contains(column) || *score >= cut)
-                .collect(),
-        })
+        self.candidates_of(logits, row, request, None)
     }
 }
 

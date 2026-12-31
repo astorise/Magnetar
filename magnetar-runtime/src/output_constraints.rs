@@ -39,6 +39,7 @@ use std::sync::Arc;
 use crate::TokenId;
 use crate::generation::GenerationParameters;
 use crate::inference_api::InferenceApiError;
+use crate::sampling::AllowedTokens;
 use crate::tokenizer::{DecodeInput, Tokenizer};
 
 /// Logit value written for a token the grammar does not allow.
@@ -1588,6 +1589,16 @@ impl ConstraintRuntime {
         let mask: Arc<[u64]> = mask.into();
         self.masks.insert(self.state, Arc::clone(&mask));
         Ok(mask)
+    }
+
+    /// [`Self::allowed`] as what a sampling request may choose from.
+    pub(crate) fn allowed_tokens(&mut self) -> Result<AllowedTokens, OutputConstraintError> {
+        let tokens = self.vocabulary.len();
+        AllowedTokens::from_words(self.allowed()?, tokens).ok_or_else(|| {
+            OutputConstraintError::VocabularyInvalid {
+                reason: "the mask does not have one bit a token".into(),
+            }
+        })
     }
 
     fn compute_mask(&self, state: u32) -> Vec<u64> {

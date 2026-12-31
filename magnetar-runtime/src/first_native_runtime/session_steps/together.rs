@@ -239,9 +239,9 @@ impl ProductionLoadedModel {
             .collect();
         let inputs = pass_inputs(&pending_tokens, &positions)?;
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
-        let samplings: Vec<Option<SamplingRequest>> = (sessions.iter().zip(&selectors))
+        let samplings: Vec<Option<SamplingRequest>> = (sessions.iter().zip(&mut selectors))
             .map(|(session, selector)| {
-                (selector.as_ref()?).for_device(&session.request, &session.committed)
+                (selector.as_mut()?).for_device(&session.request, &session.committed)
             })
             .collect();
         // One row that needs its logits brings those of all rows to the host.
