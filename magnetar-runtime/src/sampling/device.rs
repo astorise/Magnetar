@@ -13,7 +13,8 @@
 use super::*;
 use crate::TensorResourceId;
 use magnetar_provider_api::provider_api::{
-    ProviderExecutionApi, SamplingCandidateRequest, SamplingCandidates,
+    ProviderExecutionApi, RowSelection, RowSelectionRequest, SamplingCandidateRequest,
+    SamplingCandidates,
 };
 
 /// Past this many candidates, the row is downloaded.
@@ -35,7 +36,7 @@ pub struct DeviceSelectionStats {
     /// reset: the prefill and every decode step of the requests run.
     pub decode_steps: u64,
     /// Times a step's plan actually asked the Provider for a selection
-    /// (`DeviceSelectionPlan::select` called). Building a plan counts
+    /// (`select_rows_on_device` called). Building a plan counts
     /// nothing; an attempt whose answer does not settle the step still
     /// counts, and the step then reads its row back.
     pub selection_attempts: u64,
@@ -83,64 +84,54 @@ pub(crate) enum DeviceSelectionPlan<'a> {
 }
 
 impl DeviceSelectionPlan<'_> {
-    /// Asks `executor` for the selection over row `row` of `logits`. `None`
-    /// when it does not select on the Device or its answer does not settle
-    /// the step: the caller then downloads the row. Counts one attempt in
-    /// the plan's stats, when it carries them, and one settled column or
-    /// candidate selection when the answer settles the step.
+    /// [`select_rows_on_device`] for the only row `row` of this plan.
     pub(crate) fn select(
         &self,
         executor: &dyn ProviderExecutionApi,
         logits: &TensorResourceId,
         row: u64,
     ) -> Option<DeviceSelection> {
-        // An attempt is counted when the Provider is actually asked, never
-        // for building the plan.
-        self.count(|stats| stats.selection_attempts += 1);
-        let selected = self.ask(executor, logits, row);
-        if let Some(selection) = &selected {
-            self.count(|stats| match selection {
-                DeviceSelection::Column(_) => stats.settled_greedy_columns += 1,
-                DeviceSelection::Candidates(_) => stats.settled_candidate_selections += 1,
-            });
-        }
-        selected
+        select_rows_on_device(&[(row, self)], executor, logits).pop()
     }
 
-    /// The ask itself, without the counting.
-    fn ask(
-        &self,
-        executor: &dyn ProviderExecutionApi,
-        logits: &TensorResourceId,
-        row: u64,
-    ) -> Option<DeviceSelection> {
+    /// What the Provider is asked for in the row of this plan.
+    fn request(&self) -> RowSelectionRequest<'_> {
         match self {
             Self::Greedy {
                 excluded,
                 temperature,
-                columns,
                 ..
-            } => {
-                let column = executor.select_greedy_column(logits, row, excluded, *temperature)?;
-                // As for candidates, an answer that breaks the contract
-                // decides nothing: the host downloads the row instead.
-                column_conforms(column, excluded, *columns)
-                    .then_some(DeviceSelection::Column(column))
-            }
-            Self::Candidates {
-                sampling,
-                request,
-                columns,
-                ..
-            } => {
-                let returned = executor.select_sampling_candidates(logits, row, request)?;
-                // A Provider's answer that breaks the contract decides nothing:
-                // the host downloads the row instead.
-                if !answer_conforms(&returned, &request.excluded, *columns) {
-                    return None;
-                }
-                candidates_after_cuts(sampling, &returned).map(DeviceSelection::Candidates)
-            }
+            } => RowSelectionRequest::Greedy {
+                excluded,
+                temperature: *temperature,
+            },
+            Self::Candidates { request, .. } => RowSelectionRequest::Candidates(request),
+        }
+    }
+
+    /// What `answer` settles. An answer that breaks the contract settles
+    /// nothing: the host downloads the row instead.
+    fn settle(&self, answer: &RowSelection) -> Option<DeviceSelection> {
+        match (self, answer) {
+            (
+                Self::Greedy {
+                    excluded, columns, ..
+                },
+                RowSelection::Column(column),
+            ) => column_conforms(*column, excluded, *columns)
+                .then_some(DeviceSelection::Column(*column)),
+            (
+                Self::Candidates {
+                    sampling,
+                    request,
+                    columns,
+                    ..
+                },
+                RowSelection::Candidates(returned),
+            ) => answer_conforms(returned, &request.excluded, *columns)
+                .then(|| candidates_after_cuts(sampling, returned))?
+                .map(DeviceSelection::Candidates),
+            _ => None,
         }
     }
 
@@ -166,6 +157,41 @@ impl DeviceSelectionPlan<'_> {
         *slot = Some(stats);
         self
     }
+}
+
+/// Asks `executor` for the selections of `plans`, each over its row of
+/// `logits`, all at once. Gives those of the first rows, up to the first that
+/// is not settled: `executor` does not select on the Device, or its answer does
+/// not settle the step. The caller then downloads the rows. Counts one attempt
+/// for each plan in its stats, when it carries them, and each settled selection
+/// that is given.
+pub(crate) fn select_rows_on_device(
+    plans: &[(u64, &DeviceSelectionPlan<'_>)],
+    executor: &dyn ProviderExecutionApi,
+    logits: &TensorResourceId,
+) -> Vec<DeviceSelection> {
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    // An attempt is counted when the Provider is actually asked, never for
+    // building the plan.
+    let asked: Vec<_> = (plans.iter())
+        .map(|(row, plan)| {
+            plan.count(|stats| stats.selection_attempts += 1);
+            (*row, plan.request())
+        })
+        .collect();
+    let answers = executor.select_rows(logits, &asked);
+    (plans.iter().zip(&answers))
+        .map_while(|((_, plan), answer)| {
+            let selection = plan.settle(answer)?;
+            plan.count(|stats| match selection {
+                DeviceSelection::Column(_) => stats.settled_greedy_columns += 1,
+                DeviceSelection::Candidates(_) => stats.settled_candidate_selections += 1,
+            });
+            Some(selection)
+        })
+        .collect()
 }
 
 /// What a Provider's answer settles.

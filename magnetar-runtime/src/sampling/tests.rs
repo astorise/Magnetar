@@ -1022,7 +1022,9 @@ fn penalties_apply_in_the_order_repetition_frequency_presence() {
 
 use super::device::candidates_after_cuts;
 use crate::TensorResourceId;
-use magnetar_provider_api::provider_api::{SamplingCandidateRequest, SamplingCandidates};
+use magnetar_provider_api::provider_api::{
+    RowSelection, RowSelectionRequest, SamplingCandidateRequest, SamplingCandidates,
+};
 
 /// What `ProviderExecutionApi::select_sampling_candidates` specifies, over
 /// host scores.
@@ -1287,6 +1289,68 @@ impl magnetar_provider_api::ProviderExecutionApi for FixedCandidates {
         _temperature: f32,
     ) -> Option<u64> {
         self.greedy
+    }
+}
+
+/// A Provider that finds the selections of several rows in one go: it answers
+/// `answers`, and counts how often it is asked and for which rows.
+#[derive(Default)]
+struct OneAsk {
+    answers: Vec<RowSelection>,
+    asked: std::sync::Mutex<Vec<Vec<u64>>>,
+}
+
+impl magnetar_provider_api::ProviderExecutionApi for OneAsk {
+    fn submit(
+        &self,
+        _request: magnetar_provider_api::ProviderExecutionRequest,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionHandle,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn status(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionStatus,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn cancel(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderCancellationOutcome,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn complete(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionResult,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn release(
+        &self,
+        _handle: magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<(), magnetar_core::provider_status::ProviderExecutionError> {
+        unreachable!("the sampler submits nothing")
+    }
+    fn select_rows(
+        &self,
+        _logits: &TensorResourceId,
+        rows: &[(u64, RowSelectionRequest<'_>)],
+    ) -> Vec<RowSelection> {
+        let rows = rows.iter().map(|(row, _)| *row).collect();
+        self.asked.lock().unwrap().push(rows);
+        self.answers.clone()
     }
 }
 
@@ -1625,4 +1689,71 @@ fn an_uncounted_plan_counts_nothing() {
         )
         .is_some()
     );
+}
+
+/// The rows of a pass are asked for in one go, whatever each of them looks for,
+/// and each selection is the one its row gets alone.
+#[test]
+fn the_rows_of_a_pass_are_selected_in_one_ask() {
+    let (drawn, scores) = guarded_request();
+    let greedy = guarded_greedy_request();
+    let stats = super::device::SharedDeviceSelectionStats::default();
+    let plan = |request| {
+        device_selection_plan_counted(request, 16, stats.clone()).expect("a plan for the Device")
+    };
+    let (first, second) = (plan(&greedy), plan(&drawn));
+    let plans = [(3, &first), (0, &second), (1, &first)];
+    let logits = TensorResourceId::new("logits-of-a-pass");
+    let candidates = RowSelection::Candidates(honest_answer(&drawn, &scores));
+    let ask = |answers: Vec<RowSelection>| {
+        let provider = OneAsk {
+            answers,
+            ..OneAsk::default()
+        };
+        let selected = select_rows_on_device(&plans, &provider, &logits);
+        assert_eq!(*provider.asked.lock().unwrap(), [[3, 0, 1]]);
+        selected
+    };
+
+    let settled = ask(vec![
+        RowSelection::Column(7),
+        candidates.clone(),
+        RowSelection::Column(2),
+    ]);
+    let alone = selection_with(Some(honest_answer(&drawn, &scores)), &drawn);
+    assert_eq!(
+        settled,
+        [
+            DeviceSelection::Column(7),
+            alone.expect("a conforming answer settles the step"),
+            DeviceSelection::Column(2),
+        ]
+    );
+    assert_eq!(
+        counted_stats(&stats),
+        DeviceSelectionStats {
+            selection_attempts: 3,
+            settled_greedy_columns: 2,
+            settled_candidate_selections: 1,
+            ..DeviceSelectionStats::default()
+        }
+    );
+
+    // The first row without a usable answer ends the list: one that is
+    // missing, that breaks the contract, or of the other kind.
+    let of_one = [DeviceSelection::Column(7)];
+    assert_eq!(ask(vec![RowSelection::Column(7)]), of_one);
+    for answer in [RowSelection::Column(7), RowSelection::Column(99)] {
+        let answers = vec![RowSelection::Column(7), answer, RowSelection::Column(2)];
+        assert_eq!(ask(answers), of_one);
+    }
+    assert_eq!(ask(vec![RowSelection::Column(5), candidates]), []);
+    // One answer too many is not read.
+    assert_eq!(ask(vec![RowSelection::Column(7); 4]), of_one);
+    assert_eq!(counted_stats(&stats).settled_greedy_columns, 2 + 4);
+
+    // Nothing to select asks nothing.
+    let provider = OneAsk::default();
+    assert_eq!(select_rows_on_device(&[], &provider, &logits), []);
+    assert!(provider.asked.lock().unwrap().is_empty());
 }

@@ -3341,9 +3341,7 @@ pub(super) fn replay_recorded_rows(
         return Ok(None);
     }
     let materialize_clock = runtime.phase_ledger().clock();
-    let selected: Vec<DeviceSelection> = (selecting.iter())
-        .map_while(|(row, plan)| plan.select(&*executor, &recorded.logits.0, *row))
-        .collect();
+    let selected = select_rows_on_device(selecting, &*executor, &recorded.logits.0);
     let bindings = if !selecting.is_empty() && selected.len() == selecting.len() {
         BTreeMap::new()
     } else {

@@ -108,14 +108,14 @@ fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
     };
     let (none, stats) = settled(0);
     assert_eq!(none, 0);
-    let asked_once_a_pass = stats.selection_attempts;
+    // The Device is asked about all rows of a pass at once.
+    let asked = stats.selection_attempts;
     let (first, stats) = settled(1);
-    // A pass that ends at row 1 was asked about rows 0 and 1.
     assert!(first >= 4, "{first} rows");
-    assert!(stats.selection_attempts > asked_once_a_pass);
+    assert_eq!(stats.selection_attempts, asked);
     let (all, stats) = settled(3);
     assert!(all > 2 * first, "{all} rows, {first} with one a pass");
-    assert_eq!(stats.selection_attempts, all);
+    assert_eq!((stats.selection_attempts, all), (asked, asked));
 }
 
 /// A session that needs its whole row brings all of them to the host: the
