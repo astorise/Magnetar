@@ -28,9 +28,9 @@ const CANDIDATE_LIMIT: u32 = 16_384;
 /// settled_candidate_selections == decode_steps` holds; a multi-pass
 /// prefill (a history chunk or a chunked prefill) materializes one row per
 /// pass, counted where each pass materializes it, so its read-backs exceed
-/// its step count by one row per pass after the first. A pass that several
-/// sessions share brings the rows of all of them to the host as soon as one is
-/// not settled, those of the settled steps included.
+/// its step count by one row per pass after the first. The sum also exceeds the
+/// steps when several sessions share a pass and one of them is not settled: the
+/// rows of all come to the host, so a settled step counts in both terms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceSelectionStats {
     /// Steps that reached the logits decision since the counters were last

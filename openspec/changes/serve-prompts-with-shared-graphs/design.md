@@ -22,7 +22,7 @@ By default a service meets 21 shared lengths: 10 buckets, the 4 multiples of 32 
 
 - its bucket, when one holds it;
 - the longest pass, when the prompt runs in several;
-- otherwise the next multiple of 32, at most the longest pass. Without buckets, it is the prompt's own length: `MAGNETAR_PREFILL_REPLAY=0` turns off every padding that a prompt of one pass can do without.
+- otherwise the next multiple of 32, at most the longest pass. Without buckets, it is the prompt's own length: `MAGNETAR_PREFILL_REPLAY=0` turns off the padding of every prompt that runs in one pass. One that runs in several still takes the longest pass (D4).
 
 The session is then prepared against the same pair that runs its passes. The engine asks the same function at each step, so the plan and the graph agree.
 
