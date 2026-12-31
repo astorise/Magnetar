@@ -396,6 +396,21 @@ read too. Each session still gets the token it gets alone. What it costs is time
 slow as before its rows were selected on the Device. The share of such passes is not measured.
 A read of one row by the Provider would remove it.
 
+**I10 An activation enters a Tensor Core product as BF16 terms (2026-12-31).** Taken by the
+engineering assistant under the delegation at the top of this file; the owner has not ratified it
+separately, and it is reversible like the others. I8 says that activations stay `f32`, and they are
+stored and summed so. The Tensor Cores multiply `bf16` values only, so a dense matmul that runs on
+them cuts each activation into terms. From 64 rows it takes two, which keep 16 of its 24
+significant bits: the Provider did so before I8, which does not say it. For 17 to 63 rows, which
+ran on the CUDA cores before `run-short-prompts-on-tensor-cores`, it takes three, which keep all
+24. So no shape keeps fewer bits than it did when I8 was ratified.
+- Quality: A3 holds at 24, 40, 63, 64 and 512 tokens against the CUDA cores, on 48 texts of one
+  checkpoint (`Qwen2.5-0.5B-Instruct`, run 52901036838): the same 128 greedy tokens everywhere,
+  and a perplexity within 0.0001 %.
+- Speed: a third term from 64 rows on would cost time that has not been measured on a whole prompt.
+
+Reopen when a checkpoint fails A3 with two terms.
+
 ## J. Packed GGUF weights on CUDA (2026-12-25)
 
 **J1 `f32` activations by default for packed weights on CUDA (2026-12-25).** Taken by the tech

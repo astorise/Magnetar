@@ -2382,8 +2382,13 @@ jobs:
           mkdir -p "$dir"
           export MAGNETAR_QWEN_GPTQ_REFERENCE_DIR="$MAGNETAR_QWEN_REAL_CHECKPOINT_DIR"
           export MAGNETAR_TENSOR_CORE_QUALITY_REPORT="$dir/report.md"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml tensor_core_prompts_keep_the_quality_on_cuda -- --ignored --nocapture 2>&1 | tee "$dir/run.log"
-          cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml tensor_core_prompts_keep_the_quality_on_cuda -- --ignored --nocapture 2>&1 | tee "$dir/run.log" || status=$?
+          # The table says which length failed, so it is kept in that case too.
+          if [ -f "$dir/report.md" ]; then
+            cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
       - name: GPU peer-to-peer readiness, again (diagnostic)
         # The readiness printed at the start, repeated where the job's log
         # tail keeps it.
