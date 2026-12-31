@@ -239,7 +239,8 @@ impl GenerationParameters {
     }
 
     /// These parameters with speculative decoding enabled under `settings`
-    /// (`verify-speculative-and-mtp-generation`). Greedy requests only.
+    /// (`verify-speculative-and-mtp-generation`). The tokens equal those of the
+    /// same request without speculation, greedy or sampled.
     pub fn with_speculation(mut self, settings: SpeculationSettings) -> Self {
         self.speculation = settings;
         self
@@ -327,33 +328,12 @@ impl GenerationParameters {
                     .into(),
             });
         }
-        if self.device_sampling.is_some() && self.uses_step_path() {
-            return Err(GenerationError::ParameterInvalid {
-                parameter: "device sampling",
-                message: "device sampling cannot be combined with prefix reuse or \
-                          speculation (the step path does not build a sampling plan)"
-                    .into(),
-            });
-        }
         self.speculation
             .validate()
             .map_err(|error| GenerationError::ParameterInvalid {
                 parameter: "speculation",
                 message: error.to_string(),
             })?;
-        // Speculative verification is exact only for greedy selection: a
-        // stochastic request would be verified against the greedy choice and
-        // emit different tokens than its own sampling. Refused, not run
-        // target-only, so the caller learns the setting does not apply.
-        let greedy = self.greedy || !self.sampling_enabled;
-        if self.speculation.enabled && !greedy {
-            return Err(GenerationError::ParameterInvalid {
-                parameter: "speculation",
-                message: "speculative decoding requires greedy selection; stochastic sampling \
-                          is not supported with speculation enabled"
-                    .into(),
-            });
-        }
         if let Some(scope) = &self.prefix_scope
             && (scope.is_empty() || scope.len() > MAX_PREFIX_SCOPE_BYTES)
         {
@@ -910,9 +890,10 @@ fn plan_label(plan: &SamplingPlan) -> String {
 }
 
 /// The token the generation loop selects for `logits` after `generated_so_far`
-/// under `parameters`, with the loop's own sampling policy. The step path
-/// selects through this function, so its exclusions (special, pad, unknown,
-/// additional-special and beginning-of-sequence tokens) are the loop's.
+/// under `parameters`, drawn from the start of the stream. A step session
+/// selects through this function when no request selector serves it, so its
+/// exclusions (special, pad, unknown, additional-special and
+/// beginning-of-sequence tokens) are the loop's.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(crate) fn loop_selected_token(
     request: &GenerationRequest,

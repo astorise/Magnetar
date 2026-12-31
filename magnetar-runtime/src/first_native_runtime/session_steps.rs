@@ -183,21 +183,10 @@ impl FirstNativeStepSession {
     }
 
     /// The token the generation loop selects for `logits` after the committed
-    /// tokens: the loop's own selection under this session's parameters.
+    /// tokens under this session's parameters, drawn from the start of the
+    /// stream. A request that selects several tokens uses `RequestSelector`.
     pub(crate) fn select_token(&self, logits: Vec<f32>) -> Result<TokenId, InferenceApiError> {
-        self.select_token_after(&[], logits)
-    }
-
-    /// The token the generation loop selects for `logits` after the committed
-    /// tokens followed by `drafts`. Verification uses it for each row, so a
-    /// row's choice is the loop's choice at that position.
-    pub(crate) fn select_token_after(
-        &self,
-        drafts: &[TokenId],
-        logits: Vec<f32>,
-    ) -> Result<TokenId, InferenceApiError> {
-        let history: Vec<TokenId> = self.committed.iter().chain(drafts).copied().collect();
-        loop_selected_token(&self.request, &self.selection, &history, logits)
+        loop_selected_token(&self.request, &self.selection, &self.committed, logits)
             .map_err(InferenceApiError::from)
     }
 

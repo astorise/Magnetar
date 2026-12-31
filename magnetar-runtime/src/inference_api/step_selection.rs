@@ -5,9 +5,9 @@ use crate::output_constraints::{ConstraintRuntime, ConstraintStep};
 use crate::sampling_plan::SamplingPlan;
 
 /// What one generation selects its tokens with, step after step: its output
-/// constraint, its sampling plan and its random stream. The generation loop
-/// and the served sessions select through it, so the same request gets the
-/// same tokens from both.
+/// constraint, its sampling plan and its random stream. The generation loop,
+/// the served sessions and the step path select through it, so the same request
+/// gets the same tokens from all of them.
 pub(crate) struct StepSelector {
     policy: SamplingPolicy,
     plan: Option<SamplingPlan>,
@@ -76,18 +76,46 @@ impl StepSelector {
         step: &mut RuntimeModelExecutionStep,
         for_device: Option<SamplingRequest>,
     ) -> Result<SelectedToken, InferenceApiError> {
+        self.decide(
+            request,
+            generated,
+            &mut step.logits,
+            step.device_selection.as_ref(),
+            for_device,
+        )
+    }
+
+    /// Selects the token of one logits row computed after `generated`: a
+    /// verification row, or a step session's prefill or decode logits.
+    pub(crate) fn select_row(
+        &mut self,
+        request: &GenerationRequest,
+        generated: &[TokenId],
+        mut logits: Vec<f32>,
+    ) -> Result<SelectedToken, InferenceApiError> {
+        self.decide(request, generated, &mut logits, None, None)
+    }
+
+    fn decide(
+        &mut self,
+        request: &GenerationRequest,
+        generated: &[TokenId],
+        logits: &mut Vec<f32>,
+        device_selection: Option<&crate::sampling::DeviceSelection>,
+        for_device: Option<SamplingRequest>,
+    ) -> Result<SelectedToken, InferenceApiError> {
         if let Some(constraint) = &mut self.constraint {
-            constraint.mask_logits(&mut step.logits)?;
+            constraint.mask_logits(logits)?;
         }
         let rng_state = self.rng_state.take();
         let mut decided_by = None;
-        let (updated_rng_state, selected) = match (&self.plan, &step.device_selection, for_device) {
+        let (updated_rng_state, selected) = match (&self.plan, device_selection, for_device) {
             (Some(plan), _, _) => {
                 let planned = crate::generation::decode_step_from_plan(
                     request,
                     plan,
                     generated,
-                    std::mem::take(&mut step.logits),
+                    std::mem::take(logits),
                     self.policy.clone(),
                     rng_state,
                 )?;
@@ -105,7 +133,7 @@ impl StepSelector {
                 let (sampling, step) = decode_step_from_sampling_with_rng(
                     request,
                     generated,
-                    std::mem::take(&mut step.logits),
+                    std::mem::take(logits),
                     self.policy.clone(),
                     rng_state,
                 )?;

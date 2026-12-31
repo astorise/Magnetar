@@ -4,7 +4,6 @@
 //! explicit KV rows; they check the verification protocol, the KV bookkeeping
 //! and the greedy identity with target-only decoding, not a real Component.
 
-use crate::GenerationParameters;
 use crate::draft_source::{
     DraftDecoder, DraftModelSource, DraftSource, DraftSourceError, TokenizerIdentity,
 };
@@ -109,12 +108,12 @@ impl ToyTarget {
 }
 
 impl VerifyTarget for ToyTarget {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
         self.committed = prompt.to_vec();
         Ok(target_next(&self.committed))
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
@@ -129,7 +128,7 @@ impl VerifyTarget for ToyTarget {
             selections.push(target_next(&sequence));
         }
         self.last_input = tokens.to_vec();
-        Ok(selections)
+        Ok(crate::speculative_generation::tests::until_first_difference(tokens, selections))
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], _next: TokenId) -> Result<(), String> {
@@ -143,14 +142,6 @@ impl VerifyTarget for ToyTarget {
     }
 }
 
-fn greedy() -> GenerationParameters {
-    GenerationParameters {
-        greedy: true,
-        sampling_enabled: false,
-        ..GenerationParameters::default()
-    }
-}
-
 fn settings() -> SpeculationSettings {
     SpeculationSettings {
         enabled: true,
@@ -160,7 +151,7 @@ fn settings() -> SpeculationSettings {
 }
 
 fn start(prompt: &[TokenId], max_new: usize) -> SpeculativeSession {
-    SpeculativeSession::new(prompt, settings(), &greedy(), max_new, vec![]).unwrap()
+    SpeculativeSession::new(prompt, settings(), max_new, vec![]).unwrap()
 }
 
 fn draft_model(
@@ -560,7 +551,7 @@ fn a_disabled_session_stays_target_only_after_every_controller_update() {
         ..SpeculationSettings::default()
     };
     let controller = SpeculationController::new(4, 0.0, 2).unwrap();
-    let mut session = SpeculativeSession::new(&prompt, disabled, &greedy(), 12, vec![])
+    let mut session = SpeculativeSession::new(&prompt, disabled, 12, vec![])
         .unwrap()
         .with_controller(controller)
         .unwrap();

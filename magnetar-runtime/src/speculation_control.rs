@@ -13,13 +13,12 @@
 //!   A request speculates until its windowed acceptance rate falls below the
 //!   configured minimum; it then stays target-only for the rest of the request.
 //!   Target-only is also the phase for requests that cannot speculate (disabled
-//!   settings, stochastic selection).
+//!   settings).
 //!
 //! Nothing here runs a model. The controller is fed the drafted and accepted
 //! counts of each step by its caller, and the caller decides what a target-only
 //! step means for its target.
 
-use crate::GenerationParameters;
 use crate::speculative_generation::{
     ACCEPTANCE_WINDOW_STEPS, MAX_SPECULATIVE_DRAFT_TOKENS, SpeculationError, SpeculationSettings,
 };
@@ -225,12 +224,9 @@ impl SpeculationController {
         })
     }
 
-    /// Controller for a request under `settings`. Requests the settings do not
-    /// cover (disabled, or stochastic selection) start target-only.
-    pub fn for_request(
-        settings: &SpeculationSettings,
-        parameters: &GenerationParameters,
-    ) -> Result<Self, SpeculationControlError> {
+    /// Controller for a request under `settings`. Requests under disabled
+    /// settings start target-only.
+    pub fn for_request(settings: &SpeculationSettings) -> Result<Self, SpeculationControlError> {
         settings
             .validate()
             .map_err(SpeculationControlError::Settings)?;
@@ -242,7 +238,7 @@ impl SpeculationController {
             (1, 0.0)
         };
         let mut controller = Self::new(bound, minimum, ACCEPTANCE_WINDOW_STEPS as usize)?;
-        if !settings.enabled || !settings.applies_to(parameters) {
+        if !settings.applies_to() {
             controller.phase = SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating);
         }
         Ok(controller)

@@ -433,10 +433,9 @@ pub(super) fn promote_pending_kv_layer_role(
 
 impl E2eRuntimeModelExecutionEngine {
     /// One decode step's graph execution: a replay of the request's
-    /// captured step when it has one, a captured per-node execution at
-    /// [`STEP_CAPTURE_DECODE_INDEX`], and a per-node execution otherwise or
-    /// whenever capture or replay cannot be used
-    /// (`capture-and-replay-cuda-graphs`).
+    /// captured step when it has one, a captured per-node execution once one
+    /// step ran per node, and a per-node execution otherwise or whenever
+    /// capture or replay cannot be used (`capture-and-replay-cuda-graphs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_decode_graph(
         &self,
@@ -460,7 +459,7 @@ impl E2eRuntimeModelExecutionEngine {
         // resources are the same from one step to the next.
         // A replay would bypass the executor that binds and stages the
         // recurrent state (`support-qwen38-flash-next`).
-        if (graphs.recurrent || graphs.history_input) && decode_index == STEP_CAPTURE_DECODE_INDEX {
+        if (graphs.recurrent || graphs.history_input) && decode_index == 1 {
             trace_step_capture("not captured", "decode step with Runtime-owned state");
         }
         let replayable = !graphs.recurrent
@@ -523,9 +522,7 @@ impl E2eRuntimeModelExecutionEngine {
                 // Invalidated: this step runs per node, a later one may
                 // capture again.
                 self.step_replay.release(&key);
-            } else if decode_index >= STEP_CAPTURE_DECODE_INDEX
-                && !self.step_replay.is_declined(&key)
-            {
+            } else if self.step_replay.is_warm(&key) && !self.step_replay.is_declined(&key) {
                 match self.capture_decode_step(
                     runtime,
                     kv_state,
@@ -579,7 +576,7 @@ impl E2eRuntimeModelExecutionEngine {
             let provider = resolve_kernel_execution_provider(runtime, &provider)?;
             release_shared_edges(runtime, &provider, &kv_state.cache);
         }
-        execute_first_native_graph_namespaced(
+        let output = execute_first_native_graph_namespaced(
             runtime,
             &self.fixture,
             model_instance,
@@ -595,8 +592,11 @@ impl E2eRuntimeModelExecutionEngine {
             kv_stores,
             namespace.as_deref(),
             true,
-        )
-        .map(|output| (output, None))
+        )?;
+        if namespace.is_some() {
+            self.step_replay.warm(key);
+        }
+        Ok((output, None))
     }
 
     /// One decode step of a request whose KV stores are a pooled store set

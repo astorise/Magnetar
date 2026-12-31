@@ -19,6 +19,7 @@
 - [ ] 3.2 Implement stochastic acceptance (rejection sampling) once on-device sampling provides per-row distributions; until then stochastic requests stay target-only.
 - [ ] 3.3 Tests: tokenizer mismatch rejected; greedy identity; a statistical test of the output distribution under stochastic sampling.
 - [ ] 3.4 Campaign: Qwen2.5-0.5B drafting for a Qwen2.5 7B target (or the nearest available pair), including memory and the draft's own cost.
+- [x] 3.5 Let requests that sample speculate with drafts that do not depend on their random stream: select each verified row with the request's own selector, in order, and stop at the first token that differs from its draft. Tests: the tokens of the request without speculation, under the same seed, with selection on the host and on the Device.
 
 ## 4. MTP heads (stage 3)
 
@@ -31,6 +32,22 @@
 - [ ] 5.1 cargo fmt/clippy/tests in the Runtime, affected Providers and Components; WIT validation; native and `wasm32` builds.
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
 - [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
+
+## Implementation status (sampled requests, task 3.5, 2026-12-30)
+
+Ticked: 3.5, added for what was built. Requests that sample now speculate with every draft source of the repository: the n-gram source and the draft-model source both give drafts that do not depend on the request's random stream. The rows of a pass are on the host, where the request's own selector reads them (design, decision 1).
+
+- Tokens are those of the request without speculation, under the same seed: `reuse/tests.rs`, with n-gram drafts and with drafts of which every third is wrong, over temperature, `top_k`, `top_p`, penalties, token lists, processors, a planned sampling, a reused prefix and an end of sequence inside a pass. They run on the Reference CPU with the real Qwen Component, where the host selects every token.
+- A request without speculation may have its tokens selected on the Device (`StepSelector::for_device`), and one that speculates never does. `speculation_gives_the_tokens_that_the_device_selects` compares the two on a test Device that selects every token of the first: greedy, `top_p` and a repetition penalty. No Device of a real Provider has been compared yet.
+- A step without a draft is the request's ordinary decode step. It ran node by node through the verification pass, which is slower. `a_step_without_drafts_is_a_recorded_decode_step` checks that it is captured once and then replayed between verification passes, with stores from the pool and with stores of its own.
+- Measured on `Qwen2.5-0.5B-Instruct` with the optimized CPU Provider ([this job](https://github.com/astorise/Magnetar/actions/runs/52841951763/job/163577581357) of run 52841951763, which builds `58bbd24b`, whose code is the code here): 1.8 times as many tokens per second when rewriting code, and 2 to 5 % fewer on prose and JSON. The table is in [`docs/speculative-generation.md`](../../../docs/speculative-generation.md), and the test that makes it is `real_checkpoint_speculation` of `integration-tests/production-loading`. Its 90 runs with speculation (3 requests, greedy and one seed, 2, 4 and 7 drafts, 5 repeats) each gave the tokens of the run without it.
+
+Not ticked, with reasons:
+- 3.2: it asks for rejection sampling against a distribution per row. `accept_stochastic` does that for a draft model that samples its own drafts, but no request calls it, and no Device gives those distributions.
+- 2.4: verification passes are still not captured. The fallback is for good: on the JSON request it comes after 8 passes, before the answer starts to repeat its own structure.
+- 2.6 and 3.4: no figure on a GPU.
+- 3.3: no request uses a draft model, so its real-checkpoint identity is not tested. The distribution of the output has no statistical test on a model; equality of tokens under the same seed is what is tested.
+- 5.2: the guide is written, for one CPU. The gains of the campaign on the RTX 3060 are missing.
 
 ## Implementation status (executable extend-graph runtime slice, 2026-12-24)
 

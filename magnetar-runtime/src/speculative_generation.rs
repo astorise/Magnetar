@@ -3,8 +3,21 @@
 //! A draft source proposes up to `k` tokens from one request's own tokens. A
 //! verification step runs the target once over the pending token plus those
 //! drafts, accepts the longest prefix the target agrees with, and emits the
-//! target's own selection after that prefix. Under greedy selection the
-//! emitted tokens equal target-only decoding.
+//! target's own selection after that prefix. The emitted tokens equal
+//! target-only decoding, under greedy selection and under sampling.
+//!
+//! Why this is exact: row `i` of a pass holds the target's logits after the
+//! committed tokens and the first `i` drafts. The target selects from the rows
+//! in order, with the request's own selector and random stream, and stops at
+//! the first selected token that differs from its draft. It never selects from
+//! a later row. So the stream advances once per emitted token, and each token
+//! is selected from the same logits and history as without drafts. For a draft
+//! that does not depend on the stream this is rejection sampling with a one-hot
+//! proposal: a draft is accepted with the probability the target gives it.
+//!
+//! This takes a row of a pass to equal the logits of the decode step it stands
+//! for. A Provider that computes one row and several rows with Kernels that
+//! round differently can select another token on a near-tie.
 //!
 //! KV rule: rows the target writes for drafts are written in place beyond the
 //! committed row count. Only the pending token's row and the accepted drafts'
@@ -13,13 +26,12 @@
 //!
 //! This module is hardware-agnostic. The target is a [`VerifyTarget`]; the
 //! extend-graph execution that backs it on a Component is not part of this
-//! module. Stochastic acceptance is provided as a host-side primitive over
-//! per-row probability vectors. [`SpeculativeSession`] accepts only greedy
-//! requests and refuses stochastic ones.
+//! module. [`accept_stochastic`] is a separate host-side primitive for drafts
+//! sampled from a draft model's own distribution.
 
 use crate::draft_source::{DraftSource, DraftSourceError};
 use crate::speculation_control::{SpeculationControlError, SpeculationController};
-use crate::{FinishReason, GenerationParameters, GenerationUsage, TokenId};
+use crate::{FinishReason, GenerationUsage, TokenId};
 use std::{error::Error, fmt};
 
 /// Largest draft length accepted by validation. A verification step carries
@@ -115,11 +127,10 @@ impl SpeculationSettings {
         Ok(())
     }
 
-    /// Speculation applies only to greedy selection. [`SpeculativeSession`]
-    /// refuses stochastic requests rather than running them target-only.
-    pub fn applies_to(&self, parameters: &GenerationParameters) -> bool {
-        let greedy = parameters.greedy || !parameters.sampling_enabled;
-        self.enabled && greedy
+    /// Whether a request under these settings speculates. Any selection,
+    /// greedy or sampled, can be verified.
+    pub fn applies_to(&self) -> bool {
+        self.enabled
     }
 }
 
@@ -183,9 +194,9 @@ impl NgramDraftSource {
     }
 }
 
-/// Outcome of greedy verification of one step.
+/// Outcome of the verification of one step.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GreedyAcceptance {
+pub struct DraftAcceptance {
     /// Length of the accepted draft prefix (`j`).
     pub accepted_drafts: usize,
     /// The `j` accepted drafts followed by the target's selection after them.
@@ -193,30 +204,32 @@ pub struct GreedyAcceptance {
     pub emitted: Vec<TokenId>,
 }
 
-/// Greedy acceptance: `selections[i]` is the target's choice after the pending
-/// token and drafts `0..i`, so `selections` has one more entry than `drafts`.
-pub fn accept_greedy(
+/// Acceptance of the target's selections. `selections[i]` is the target's
+/// choice after the pending token and drafts `0..i`. The selections end at the
+/// first one that differs from its draft; when none differs, there is one more
+/// selection than drafts. Any other length is refused.
+pub fn accept_selected(
     drafts: &[TokenId],
     selections: &[TokenId],
-) -> Result<GreedyAcceptance, SpeculationError> {
-    if selections.len() != drafts.len() + 1 {
-        return Err(SpeculationError::ShapeMismatch {
-            message: format!(
-                "verification returned {} selections for {} drafts; expected {}",
-                selections.len(),
-                drafts.len(),
-                drafts.len() + 1
-            ),
-        });
-    }
+) -> Result<DraftAcceptance, SpeculationError> {
     let accepted_drafts = drafts
         .iter()
         .zip(selections)
         .take_while(|(draft, selected)| draft == selected)
         .count();
+    if selections.len() != accepted_drafts + 1 {
+        return Err(SpeculationError::ShapeMismatch {
+            message: format!(
+                "verification returned {} selections for {} drafts of which {accepted_drafts} match; expected {}",
+                selections.len(),
+                drafts.len(),
+                accepted_drafts + 1
+            ),
+        });
+    }
     let mut emitted = drafts[..accepted_drafts].to_vec();
     emitted.push(selections[accepted_drafts]);
-    Ok(GreedyAcceptance {
+    Ok(DraftAcceptance {
         accepted_drafts,
         emitted,
     })
@@ -336,19 +349,20 @@ fn sample_from(weights: &[f32], uniform: f64) -> TokenId {
 
 /// The target side of a verification step.
 pub trait VerifyTarget {
-    /// Runs the whole prompt, commits its rows, and returns the target's greedy
-    /// choice after its last row: the session's first pending token.
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String>;
+    /// Runs the whole prompt, commits its rows, and returns the target's
+    /// selection after its last row: the session's first pending token.
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String>;
 
     /// Runs the target over `tokens`, whose positions start at
     /// `committed_rows`. The rows are written in place beyond the committed
-    /// count and are not committed by this call. Returns the target's greedy
-    /// selection after each input token.
-    fn verify_greedy(
-        &mut self,
-        committed_rows: usize,
-        tokens: &[TokenId],
-    ) -> Result<Vec<TokenId>, String>;
+    /// count and are not committed by this call.
+    ///
+    /// Returns the target's selections after the input tokens, in order, up to
+    /// and including the first one that differs from the next input token; all
+    /// of them when none differs. A target with a random stream must not select
+    /// from a later row, so the stream advances once per returned token.
+    fn verify(&mut self, committed_rows: usize, tokens: &[TokenId])
+    -> Result<Vec<TokenId>, String>;
 
     /// Commits the verification that just ran: the pending token's row and the
     /// first `accepted.len()` drafts' rows are kept, and `next` (the target's
@@ -389,7 +403,7 @@ impl SpeculativeOutput {
     }
 }
 
-/// One greedy generation of one request with speculation.
+/// One generation of one request with speculation.
 ///
 /// The session owns the request's history, committed row count and pending
 /// token. Draft sources receive only this history. A failed verification
@@ -417,15 +431,12 @@ pub struct SpeculativeSession {
 }
 
 impl SpeculativeSession {
-    /// Starts a session. Greedy requests run speculatively when enabled, and
-    /// every step is target-only otherwise. A stochastic request (sampling
-    /// enabled and not greedy) is refused: this session verifies greedily and
-    /// does not carry sampling parameters, so it would silently emit greedy
-    /// output.
+    /// Starts a session. It speculates when `settings` enable it, and every
+    /// step is target-only otherwise. How a token is selected is the target's
+    /// business.
     pub fn new(
         prompt: &[TokenId],
         settings: SpeculationSettings,
-        parameters: &GenerationParameters,
         max_new_tokens: usize,
         eos_token_ids: Vec<TokenId>,
     ) -> Result<Self, SpeculationError> {
@@ -442,14 +453,7 @@ impl SpeculativeSession {
                 message: "max new tokens must be greater than zero".into(),
             });
         }
-        if parameters.sampling_enabled && !parameters.greedy {
-            return Err(SpeculationError::Unsupported {
-                message: "stochastic sampling is not supported by greedy speculative sessions; \
-                          use greedy selection or the target-only sampling path"
-                    .into(),
-            });
-        }
-        let draft_length = if settings.applies_to(parameters) {
+        let draft_length = if settings.applies_to() {
             settings.max_draft_tokens
         } else {
             0
@@ -536,7 +540,7 @@ impl SpeculativeSession {
         }
         let prompt_len = self.history.len();
         let first = target
-            .prefill_greedy(&self.history)
+            .prefill(&self.history)
             .map_err(|message| SpeculationError::Target { message })?;
         self.prefilled = true;
         self.committed_rows = prompt_len;
@@ -636,9 +640,9 @@ impl SpeculativeSession {
         input.push(pending);
         input.extend_from_slice(&drafts);
         let selections = target
-            .verify_greedy(self.committed_rows, &input)
+            .verify(self.committed_rows, &input)
             .map_err(|message| SpeculationError::Target { message })?;
-        let acceptance = accept_greedy(&drafts, &selections)?;
+        let acceptance = accept_selected(&drafts, &selections)?;
         // The target commits the accepted rows and takes the correction as
         // its pending token. If it refuses, this session changes nothing.
         let correction =
@@ -808,4 +812,4 @@ impl From<SpeculationControlError> for SpeculationError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

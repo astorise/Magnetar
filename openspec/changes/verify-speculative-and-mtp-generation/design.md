@@ -29,7 +29,13 @@ The extend graph writes KV for all `k + 1` positions in place; committing `j + 1
 
 Commit rule (decided): the pending-token rule above is kept. The alternative, committing the correction in the step that produces it, is not realizable without an extra one-row pass per step, and it would commit a row the model has not computed, which breaks greedy identity. Measured on the toy target in `speculative_generation/tests.rs` (64 generated tokens, prompt of 6, `k` from 1 to 7): verify passes per generated token range from 0.266 to 0.531 depending on acceptance and draft length; the commit rule does not change the pass count, since each step is one pass whatever the committed bookkeeping.
 
-Greedy acceptance compares token ids. Stochastic acceptance uses the standard rejection rule (accept `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`, otherwise sample from the normalized `max(0, p_target - p_draft)`); an n-gram draft is treated as a deterministic draft (`p_draft = 1` on its token). Stochastic acceptance needs the target's distribution per row on the Device; until `keep-sampling-on-device` provides it, stochastic requests run target-only.
+Acceptance compares token ids, whatever the selection (decided 2026-12-30). The Runtime selects from the rows of a verification pass in order, with the request's own selector and random stream, and stops at the first token that differs from its draft. It never draws from a later row.
+
+- **Why it is exact.** Row `i` holds the target's logits after the committed tokens and the first `i` drafts. It is only read when those drafts were the selected tokens, so each token is drawn from the logits, the history and the stream position of target-only decoding. The tokens are the same for the same seed, which is more than the same distribution.
+- **How it relates to rejection sampling.** A draft that does not depend on the stream has `p_draft = 1` on its token. The standard rule accepts it with probability `p_target(d_i)`, and otherwise samples from the target without `d_i`. Drawing once from the target and comparing does both.
+- **What it does not need.** Neither a distribution per row on the Device nor `keep-sampling-on-device`: the rows are already on the host, where the request's selector reads them. This replaces the earlier rule, which kept sampled requests target-only until the Device gave those distributions.
+- **What stays apart.** A draft model that samples its own drafts has `p_draft < 1`. `accept_stochastic` (accept with `min(1, p_target / p_draft)`, otherwise sample from the normalized `max(0, p_target - p_draft)`) is kept for that source and has no caller yet. Its tokens would follow the target's distribution without being those of target-only decoding.
+- **Limit.** The proof takes a row of a pass to equal the logits of the decode step it replaces. Where a Provider computes them by two kernels that round differently, a draw that falls between the two results gives another token, as a near-tie does under greedy selection.
 
 ### 2. Graph contract: `build-extend-graph`
 
@@ -58,6 +64,8 @@ A verification pass writes the K/V rows of all its `length` rows in place, but c
 ### 4. Capture and scheduling
 
 A verify step with a fixed `k` has fixed shapes, so it is captured and replayed like a decode step (position and key count advancing). The draft length is adapted only among a few captured lengths (for example 1, 2, 4), each captured once. If acceptance makes speculation slower than target-only decode (measured per request over a window), the request falls back to target-only steps.
+
+A step that has no draft is the request's ordinary decode step, with its recording or its program, and not a verification pass of one row. A request whose text repeats nothing then costs what it costs without speculation. Such a step can follow a verification pass, so a request's step is captured once one ran per node, and no longer from its second token on.
 
 ### 5. Controls and reporting
 
@@ -100,7 +108,7 @@ Rejected rows need no rollback. Attention is causal over absolute positions, and
 
 Tests: `integration-tests/production-loading/src/tests_recurrent_step_session.rs` exécute ces chemins sur le petit checkpoint Qwen3.5 hybride (`fixtures/qwen3_5/hybrid`, Reference CPU) et compare logits et jetons à une session de préfill complet. Le fork et le rejeu ont été mutés (fork sauté, rejeu sauté, état en attente conservé): chaque mutation fait échouer au moins un test.
 
-**Trait change.** `VerifyTarget` gains `prefill_greedy` (commits prompt rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify_greedy` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state.
+**Trait change.** `VerifyTarget` gains `prefill` (commits the prompt's rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state. The two methods that select were named `prefill_greedy` and `verify_greedy` until sampled requests could speculate.
 
 **Tests.** Uncached equality for (A) on the real Qwen Component (Reference CPU); speculative greedy identity against the non-speculative generation for `k` in {1, 2, 4}; all-rejected and all-accepted steps with a scripted draft source; bf16 and non-f32 prefix requests give a safe miss.
 
