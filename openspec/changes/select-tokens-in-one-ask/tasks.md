@@ -5,9 +5,9 @@
 
 ## 2. Provider
 
-- [ ] 2.1 Answer it in one submission in the CUDA Provider. Test on a GPU: each row of a grouped ask gets the answer of a selection by the host.
+- [x] 2.1 Answer it in one submission in the CUDA Provider. Test on a GPU: each row of a grouped ask gets the answer of a selection by the host.
 - [ ] 2.2 Pin it.
 
 ## 3. Measurement
 
-- [ ] 3.1 Measure a service on a GPU with 1 to 8 clients, rows asked for one by one and together: throughput, and the same answers.
+- [x] 3.1 Measure a service on a GPU with 1 to 8 clients, rows asked for one by one and together: throughput, and the same answers.
