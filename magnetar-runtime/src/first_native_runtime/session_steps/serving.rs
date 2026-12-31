@@ -547,6 +547,18 @@ impl<'a> StepServingExecutor<'a> {
         }
     }
 
+    /// Whether session `id`, whose step runs by itself, may verify drafts: no
+    /// other session decodes, or the model shares no pass between them. Its
+    /// graph and its histories may refuse one that its Provider could run.
+    fn may_draft(&self, id: ServingSessionId, step: &ServingStep) -> bool {
+        let drafts = self
+            .active
+            .get(&id)
+            .and_then(|session| session.drafts.as_ref());
+        drafts.is_some_and(ServedDrafts::may_verify)
+            && (step.decode.len() == 1 || self.model.sessions_per_decode_pass().is_err())
+    }
+
     /// Gives the next token of a session that decodes by itself in this step.
     /// `may_draft` is whether it may verify drafts: a pass over several of its
     /// own tokens would keep it out of one shared with other sessions.
@@ -732,11 +744,10 @@ impl ServingStepExecutor for StepServingExecutor<'_> {
             }
         }
         let mut ran = self.decode_together(&step.decode);
-        let may_draft = step.decode.len() == 1 || self.model.sessions_per_pass().is_err();
         for id in &step.decode {
             let outcome = match ran.remove(id) {
                 Some(shared) => self.select_decoded(*id, shared),
-                None => self.decode(*id, may_draft),
+                None => self.decode(*id, self.may_draft(*id, step)),
             };
             outcomes.insert(*id, outcome);
         }
