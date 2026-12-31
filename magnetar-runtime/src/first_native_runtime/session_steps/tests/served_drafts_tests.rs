@@ -415,7 +415,7 @@ fn a_recurrent_model_answers_without_drafts() {
     let mut model = loaded_model_over(hybrid_canonical_fixture(2));
     for (prompt, longer) in [("hi", false), ("abcdef", true)] {
         let plain = alone(&mut model, request(prompt, 8));
-        let prompt_tokens = plain.result().output.usage.prompt_tokens as usize;
+        let prompt_tokens = plain.result().output.usage.prompt_tokens;
         assert_eq!(prompt_tokens > policy().max_prefill_chunk_tokens, longer);
         let plain = plain.tokens();
         let speculative = speculative(request(prompt, 8));
