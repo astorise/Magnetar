@@ -248,8 +248,9 @@ impl ProductionLoadedModel {
                 }
             };
             if let Some((recorded, output)) = captured {
-                trace_step_capture("captured", format!("pass {namespace}"));
+                // First: until it is recorded, nothing would release it.
                 replay.record_shared_pass(key.clone(), recorded);
+                trace_step_capture("captured", format!("pass {namespace}"));
                 return Ok(RanPass::unrecorded(output));
             }
             // Larger stores than the ones it recorded may need more of the
