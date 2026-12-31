@@ -19,7 +19,7 @@ let parameters = GenerationParameters::default().with_speculation(SpeculationSet
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_draft_tokens` | 4 | Most tokens guessed for one pass, up to 7. |
-| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same words earlier in the prompt or the answer. |
+| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same 3 tokens earlier in the prompt or the answer. Nothing is guessed when the last 3 tokens are new. |
 | `min_acceptance_rate` | 0.25 | Below this share of right guesses over 8 passes, the request stops guessing. |
 
 `MAGNETAR_DISABLE_SPECULATION=1` turns it off for the whole process, whatever
@@ -60,27 +60,26 @@ after the first one: median and range of 5 runs. Sampling is at temperature 0.7,
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 29.8 (28.2–30.2) | 52.4 (50.2–53.3) | 53.4 (50.8–54.4) |
-| | sampled | 28.3 (27.5–28.6) | 49.4 (49.0–50.6) | 50.5 (49.2–51.6) |
-| Turn a list into JSON | greedy | 29.5 (28.6–29.7) | 28.7 (28.5–29.0) | 28.8 (27.9–29.0) |
-| | sampled | 28.2 (26.2–28.2) | 27.2 (26.0–27.8) | 27.2 (26.4–28.0) |
-| Write a story | greedy | 29.6 (28.3–29.9) | 28.6 (26.9–29.0) | 28.2 (27.8–29.0) |
-| | sampled | 28.0 (27.2–28.7) | 27.5 (27.1–27.8) | 27.0 (26.4–27.5) |
+| Rewrite a Python class | greedy | 31.7 (31.5–32.1) | 66.8 (65.5–66.9) | 66.1 (63.8–66.4) |
+| | sampled | 30.8 (30.7–30.9) | 64.2 (61.9–64.4) | 63.3 (63.3–63.7) |
+| Turn a list into JSON | greedy | 31.7 (31.7–31.8) | 36.0 (36.0–36.3) | 34.0 (33.8–34.1) |
+| | sampled | 30.6 (30.4–30.8) | 35.1 (34.6–35.3) | 33.2 (33.2–33.4) |
+| Write a story | greedy | 32.1 (32.1–32.3) | 31.9 (31.4–32.2) | 31.6 (31.5–31.8) |
+| | sampled | 31.1 (31.0–31.1) | 30.9 (30.7–30.9) | 30.5 (30.4–30.6) |
 
 Every run gave exactly the tokens of the run without speculation: 90 runs, for
 the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
 The requests and the timing are the test `real_checkpoint_speculation` of
 `integration-tests/production-loading`. The figures are those of the job
-[sampled requests speculate](https://github.com/astorise/Magnetar/actions/runs/52841951763/job/163577581357),
-which builds commit `58bbd24b` of this repository.
+[guess after three repeated tokens](https://github.com/astorise/Magnetar/actions/runs/52841951763/job/163577580903),
+which builds commit `eba322d1` of this repository.
 
-- **Text copied from the prompt gains.** Of 137 tokens guessed for the class, 108
+- **Text copied from the prompt gains.** Of 132 tokens guessed for the class, 107
   were right.
-- **Other text loses a little**, 2 to 5 %. Its few guesses are nearly all wrong.
-  A step without a guess costs what it costs without speculation.
-- **The JSON stops guessing too soon.** Its first guesses, taken from the prompt,
-  are mostly wrong (3 right of 13). The request then stops for good, before its
-  own structure starts to repeat.
+- **An answer that repeats its own structure gains less.** 43 of the 95 guesses
+  for the JSON were right, and it goes 14 % faster.
+- **Other text loses next to nothing.** The story made 17 guesses in 150 tokens
+  and 4 were right. It is 1 % slower with up to 4 guesses, 2 % with up to 7.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
 These figures are for one CPU. A GPU has not been measured yet.

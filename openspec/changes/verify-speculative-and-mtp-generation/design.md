@@ -57,7 +57,7 @@ A verification pass writes the K/V rows of all its `length` rows in place, but c
 
 ### 3. Draft sources
 
-- **n-gram (stage 1)**: find the longest suffix (up to `n` tokens, default 3) of the request's tokens that also occurs earlier in the prompt or output; propose the `k` tokens that followed its most recent earlier occurrence. Host-side, O(length) per step with a rolling index; no model.
+- **n-gram (stage 1)**: find the longest suffix (from 3 to `n` tokens, default 3; `n` tokens exactly when `n` is below 3) of the request's tokens that also occurs earlier in the prompt or output; propose the `k` tokens that followed its most recent earlier occurrence. Host-side, O(length) per step with a rolling index; no model. A source that may match 3 tokens or more does not try one or two: the token that followed them before is too often not the next one, and a verification pass costs more than a decode step. A caller that sets `n` to 1 or 2 asks for that, and gets it.
 - **Draft model (stage 2)**: a second Model Instance, loaded and trust-verified like any other, with the same tokenizer (checked by tokenizer identity). It decodes `k` tokens with its own KV, then, after verification, its KV is advanced or trimmed to the accepted prefix (same in-place rule) and fed the target's correction. It may live on another Device; resolution and affinity apply as for any instance.
 - **MTP (stage 3)**: a Component declares heads (count, output edges); the decode graph also emits their logits; the Runtime takes their argmax (greedy) as the next step's drafts. Needs a Component for a model family that ships MTP heads, which is part of the DeepSeek/Qwen3-Next Component work.
 

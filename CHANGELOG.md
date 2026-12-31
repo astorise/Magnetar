@@ -28,6 +28,12 @@
 
 ### Changed
 
+- A request that speculates with the default source drafts only when its last 3
+  tokens occurred earlier (`MIN_NGRAM_MATCH`), and no longer after a single
+  repeated token: it makes fewer drafts, and the tokens are the same. So does
+  any `NgramDraftSource` with a `max_ngram` of 3 or more. With 1 or 2, it still
+  drafts at that length.
+
 - Breaking: requests that sample can speculate, so the speculation API no
   longer speaks of greedy selection. `VerifyTarget::prefill_greedy` and
   `verify_greedy` are now `prefill` and `verify`, `accept_greedy` and
