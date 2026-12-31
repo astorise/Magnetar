@@ -1566,6 +1566,8 @@ pub struct ProductionLoadedModel {
     /// Prefixes registered for reuse under a sharing scope
     /// (`reuse-compatible-prefixes-in-batches`), with the reuse counters.
     pub(super) prefix_store: PrefixStore,
+    /// The adapters registered for this model's sessions.
+    pub(super) adapters: super::adapters::AdapterRegistry,
 }
 
 /// `enforce-local-multigpu-and-expert-placement` tensor parallelism: with
@@ -2131,6 +2133,7 @@ impl ProductionLoadedModel {
             expert_ranking_handoff,
             execution_engine,
             prefix_store: PrefixStore::default(),
+            adapters: Default::default(),
         })
     }
 
@@ -2691,43 +2694,11 @@ impl ProductionLoadedModel {
             // A bucketed prefill's graph and plan have its bucket's length
             // (`replay-bucketed-prefill`), as the engine's step expects.
             let clock = self.runtime.phase_ledger().clock();
+            self.lease_adapter(&session, parameters.adapter_set.as_ref())?;
+            let graphs = self.graphs_under(parameters.adapter_set.as_ref())?;
             let (graph_length, component_graphs) = loop {
                 let graph_length = self.graph_cache.prefill_graph_length(prompt_token_count);
-                let component_graphs = match self.graph_cache.get(graph_length) {
-                    Some(graphs) => graphs,
-                    None => {
-                        let graphs = Arc::new(
-                            match &self.component_digest {
-                                Some(digest) => {
-                                    build_first_native_graphs_from_named_component_for_artifact(
-                                        digest,
-                                        &architecture_config_from_first_native_model_config(
-                                            &self.fixture.config,
-                                        ),
-                                        &self.fixture.manifest.tensors,
-                                        &self.fixture.identity,
-                                        graph_length,
-                                    )
-                                }
-                                .map(|(graphs, _definition, _instance)| graphs),
-                                None => build_first_native_graphs_from_real_qwen_component(
-                                    &self.fixture,
-                                    graph_length,
-                                )
-                                .map(|(graphs, _definition, _instance)| graphs),
-                            }
-                            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                                reason: error.to_string(),
-                            })
-                            .map(|graphs| {
-                                self.graph_cache
-                                    .prepare(&self.runtime, graphs, graph_length)
-                            })?,
-                        );
-                        self.graph_cache.insert(graph_length, Arc::clone(&graphs));
-                        graphs
-                    }
-                };
+                let component_graphs = self.graphs_from(&graphs, graph_length)?;
                 if component_graphs.history_input
                     && (graph_length != prompt_token_count
                         || self.graph_cache.is_prefill_bucket(graph_length))
@@ -2865,6 +2836,7 @@ impl ProductionLoadedModel {
             }
             _ => Ok(()),
         };
+        self.release_adapter(session);
         let close = close_inference_session(&mut self.runtime, session);
         let forget = if close.is_ok() {
             self.runtime
@@ -2901,6 +2873,7 @@ impl ProductionLoadedModel {
         }
         let decoded_text = self.decoded_text(&generation_result.output.generated_token_ids);
         let generation_result = generation_result.with_decoded_text(decoded_text);
+        self.release_adapter(&session);
         close_inference_session(&mut self.runtime, &session)?;
         self.runtime
             .forget_closed_inference_session(&session)

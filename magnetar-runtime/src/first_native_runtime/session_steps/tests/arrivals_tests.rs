@@ -333,7 +333,10 @@ fn only_a_graph_with_its_whole_history_in_place_splits_prompts() {
     assert!(model.splits_prompts(4).expect("the graph builds"));
     for (recurrent, history_input) in [(true, false), (false, true)] {
         let graphs = model.component_prefill_graphs(4).expect("it builds");
-        let mut graphs = model.graph_cache.prepare(&model.runtime, graphs, 4);
+        let mut graphs = model
+            .graph_cache
+            .prepare(&model.runtime, graphs, 4)
+            .expect("graphs");
         (graphs.recurrent, graphs.history_input) = (recurrent, history_input);
         model.graph_cache.insert(4, Arc::new(graphs));
         assert!(!model.splits_prompts(4).expect("the graph is kept"));

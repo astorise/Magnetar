@@ -210,7 +210,11 @@ impl Harness {
             None => {
                 let graphs =
                     first_native_component_graphs_for_prompt(&self.fixture, length).unwrap();
-                let graphs = Arc::new(cache.prepare(&self.runtime, graphs, length));
+                let graphs = Arc::new(
+                    cache
+                        .prepare(&self.runtime, graphs, length)
+                        .expect("graphs"),
+                );
                 cache.insert(length, Arc::clone(&graphs));
                 graphs
             }
@@ -620,7 +624,7 @@ fn admission_honors_a_providers_divergent_stored_bytes_report() {
         Some(graphs) => graphs,
         None => {
             let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
-            let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+            let graphs = Arc::new(cache.prepare(&runtime, graphs, length).expect("graphs"));
             cache.insert(length, Arc::clone(&graphs));
             graphs
         }
@@ -779,7 +783,7 @@ fn pool_budget_honors_a_providers_divergent_stored_bytes_report() {
             Some(graphs) => graphs,
             None => {
                 let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
-                let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+                let graphs = Arc::new(cache.prepare(&runtime, graphs, length).expect("graphs"));
                 cache.insert(length, Arc::clone(&graphs));
                 graphs
             }

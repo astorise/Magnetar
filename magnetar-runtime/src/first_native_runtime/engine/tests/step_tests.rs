@@ -1337,9 +1337,13 @@ fn the_graph_passes_remove_an_unread_branch_from_cached_graphs() {
         first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build");
     let branched = with_unread_branches(&graphs);
     let cache = ComponentGraphCache::default();
-    let original = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&graphs), 2);
+    let original = cache
+        .prepare(&runtime, FirstNativeComponentGraphs::clone(&graphs), 2)
+        .expect("graphs");
     cache.set_graph_passes(true);
-    let pruned = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
+    let pruned = cache
+        .prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2)
+        .expect("graphs");
     assert_eq!(cache.rewrite_stats().refused, 0);
     // With the passes on, the cached graphs are the original graphs, so they
     // carry the original fingerprint. The branched content is fingerprinted
@@ -1463,7 +1467,9 @@ fn the_graph_passes_remove_an_unread_branch_from_an_extend_graph() {
         .expect("a real three-row extend graph builds");
     let cache = ComponentGraphCache::default();
     cache.set_graph_passes(true);
-    let pruned = cache.prepare_extend(&runtime, with_unread_branch(&graph));
+    let pruned = cache
+        .prepare_extend(&runtime, with_unread_branch(&graph))
+        .expect("graphs");
     assert!(pruned.graph == graph);
     assert_eq!(
         pruned.graph.edges[&TensorEdgeId::new("logits")]
@@ -1515,11 +1521,12 @@ fn generation_from_pruned_graphs_gives_the_same_tokens() {
     let graphs =
         first_native_component_graphs_for_prompt(&fixture, length).expect("component graphs build");
     let runtime = build_runtime_with_model_execution_engine(&fixture);
-    let cached = Arc::new(pruned.graph_cache.prepare(
-        &runtime,
-        with_unread_branches(&graphs),
-        length,
-    ));
+    let cached = Arc::new(
+        pruned
+            .graph_cache
+            .prepare(&runtime, with_unread_branches(&graphs), length)
+            .expect("graphs"),
+    );
     for graph in [&cached.graphs.prefill, &cached.graphs.decode] {
         assert!(!graph.nodes.contains_key(&ExecutionNodeId::new("dead.0")));
     }

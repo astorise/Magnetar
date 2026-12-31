@@ -325,7 +325,11 @@ impl Served {
         let graphs = cache.get(length).unwrap_or_else(|| {
             let graphs = first_native_component_graphs_for_prompt(&self.fixture, length)
                 .expect("graphs build");
-            let graphs = Arc::new(cache.prepare(&self.runtime, graphs, length));
+            let graphs = Arc::new(
+                cache
+                    .prepare(&self.runtime, graphs, length)
+                    .expect("graphs"),
+            );
             cache.insert(length, Arc::clone(&graphs));
             graphs
         });
@@ -489,7 +493,7 @@ fn a_nodes_form_is_checked_under_the_plans_pins() {
             }
         }
     }
-    let graphs = Arc::new(cache.prepare(&served.runtime, graphs, 2));
+    let graphs = Arc::new(cache.prepare(&served.runtime, graphs, 2).expect("graphs"));
     cache.insert(2, graphs);
     let mut before = served.start("before");
 

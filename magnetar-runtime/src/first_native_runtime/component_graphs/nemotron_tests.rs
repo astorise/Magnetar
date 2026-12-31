@@ -544,7 +544,10 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
     );
     model.set_prefill_chunk(4);
     let (probe_graphs, _, _) = build(&config, weights.clone(), 4).unwrap();
-    let probe = model.graph_cache.prepare(&model.runtime, probe_graphs, 4);
+    let probe = model
+        .graph_cache
+        .prepare(&model.runtime, probe_graphs, 4)
+        .expect("graphs");
     assert!(
         super::super::prefill_chunks::recurrent_prefill_continues_history(&probe.prefill),
         "the optimized prefill must preserve the qualified continuation profile"

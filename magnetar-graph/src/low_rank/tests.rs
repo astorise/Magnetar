@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::execution_graph::{GraphKvCacheBehavior, GraphKvCacheMetadata};
 use crate::graph_fusion::{MATMUL_RESIDUAL_OPERATOR, fuse_matmul_bias, fuse_matmul_residual};
 use crate::graph_passes::publish_rewrite;
 use crate::{
@@ -175,6 +176,31 @@ fn a_weight_that_two_projections_read_is_adapted_at_both() {
     );
 }
 
+/// Values a session keeps are the adapted ones.
+#[test]
+fn the_history_mark_stays_on_the_sum() {
+    let mut base = graph();
+    let out = TensorEdgeId::new("q.out");
+    let history = GraphKvCacheMetadata {
+        cache_id: "layer0.values".into(),
+        behavior: GraphKvCacheBehavior::Output,
+        compatibility_key: "kv".into(),
+        paged: false,
+    };
+    base.edges.get_mut(&out).unwrap().kv_cache = Some(history.clone());
+    let (adapted, _) = apply_low_rank(&base, "a", &targets(&["q"])).unwrap();
+    let kept: Vec<_> = adapted
+        .edges
+        .values()
+        .filter(|edge| edge.kv_cache.is_some())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, out);
+    assert_eq!(kept[0].kv_cache, Some(history));
+    let sum = &adapted.nodes[&ExecutionNodeId::new("q.adapter-sum")];
+    assert_eq!(sum.outputs, [out]);
+}
+
 #[test]
 fn an_adapter_that_the_graph_cannot_take_whole_is_refused() {
     let refusal = |graph: &ExecutionGraph, names: &[&str]| {
@@ -207,17 +233,6 @@ fn an_adapter_that_the_graph_cannot_take_whole_is_refused() {
             .insert(attribute.into(), OperatorAttributeValue::Boolean(true));
         assert_eq!(refusal(&transposed, &["q"]), unsupported);
     }
-    let mut split = graph();
-    split
-        .nodes
-        .get_mut(&ExecutionNodeId::new("q"))
-        .unwrap()
-        .attributes
-        .insert(
-            TENSOR_PARALLEL_ATTRIBUTE.into(),
-            OperatorAttributeValue::String("row".into()),
-        );
-    assert_eq!(refusal(&split, &["q"]), unsupported);
     let mut aliased = graph();
     aliased
         .edges

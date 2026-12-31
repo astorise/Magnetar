@@ -29,10 +29,10 @@ fn verify_cache_hit_past_the_context_is_refused_and_changes_nothing() {
     let context = model.fixture.config.architecture.context_length;
     let length = 3;
     let built = model
-        .verify_graphs(0, length)
+        .verify_graphs(None, 0, length)
         .expect("the first pass builds the graph");
 
-    let refused = model.verify_graphs(context - length + 1, length);
+    let refused = model.verify_graphs(None, context - length + 1, length);
     assert!(
         matches!(
             &refused,
@@ -52,7 +52,7 @@ fn verify_cache_hit_past_the_context_is_refused_and_changes_nothing() {
     );
 
     let fitting = model
-        .verify_graphs(context - length, length)
+        .verify_graphs(None, context - length, length)
         .expect("a pass ending exactly at the context is reused");
     assert!(
         Arc::ptr_eq(&built, &fitting),
@@ -71,7 +71,7 @@ fn verify_graphs_fails_closed_on_a_position_baked_graph() {
         .component_extend_graph(0, length)
         .expect("the real extend graph builds");
 
-    let baked = model.verify_graphs_with(4, length, |position, _| {
+    let baked = model.verify_graphs_with(None, 4, length, |position, _| {
         Ok(position_baked(base.clone(), position))
     });
     assert!(
@@ -89,6 +89,6 @@ fn verify_graphs_fails_closed_on_a_position_baked_graph() {
     );
 
     model
-        .verify_graphs_with(4, length, |_, _| Ok(base.clone()))
+        .verify_graphs_with(None, 4, length, |_, _| Ok(base.clone()))
         .expect("a position-independent graph is accepted");
 }

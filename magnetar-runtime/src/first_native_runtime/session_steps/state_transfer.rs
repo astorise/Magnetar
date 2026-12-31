@@ -145,7 +145,7 @@ impl ProductionLoadedModel {
             .execution_engine
             .prefill_graph_length(session.prompt_token_count());
         let graphs = self
-            .prompt_graphs(length)
+            .prompt_graphs(&session.request, length)
             .map_err(|_| InferenceStateError::Binding { field: "graphs" })?;
         if !graphs.recurrent {
             return Ok(RecurrentExpectation {

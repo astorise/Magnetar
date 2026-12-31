@@ -198,7 +198,7 @@ impl E2eRuntimeModelExecutionEngine {
             // bucket's graph, which the plan was prepared against.
             let graph_length = self.prefill_graph_length(prompt_token_count);
             let graph_build_clock = runtime.phase_ledger().clock();
-            let baseline = self.component_graphs_for_length(runtime, graph_length)?;
+            let baseline = self.component_graphs_for_length(runtime, request, graph_length)?;
             if baseline.history_input {
                 if graph_length != prompt_token_count {
                     return Err(InferenceApiError::GraphPlanningFailed {
@@ -216,6 +216,7 @@ impl E2eRuntimeModelExecutionEngine {
             {
                 self.component_graphs_for_history_position(
                     runtime,
+                    request,
                     &baseline,
                     prompt_token_count,
                     absolute_position as u64,

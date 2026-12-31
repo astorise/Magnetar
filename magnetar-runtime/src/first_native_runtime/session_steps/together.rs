@@ -127,9 +127,11 @@ impl ProductionLoadedModel {
         }
         // The graph is the same at every position (`verify_graphs`).
         let start = sessions[0].committed_rows();
-        let extend = self.verify_graphs_with(start, rows as u64, |position, rows| {
-            self.component_extend_graph(position, rows)
-        })?;
+        let adapter_set = sessions[0].request.parameters.adapter_set.as_ref();
+        let extend =
+            self.verify_graphs_with(adapter_set, start, rows as u64, |position, rows| {
+                self.component_extend_graph(position, rows)
+            })?;
         let geometry = AttentionGeometry::from(&self.fixture.config.architecture);
         let graphs = extend
             .shared(|graph| {

@@ -172,7 +172,7 @@ fn run_capped(
                 graphs.decode_node_count += 1;
             }
             let graphs = Arc::new(if gather {
-                cache.prepare(&runtime, graphs, length)
+                cache.prepare(&runtime, graphs, length).expect("graphs")
             } else {
                 CachedGraphs::new(graphs)
             });
@@ -451,7 +451,11 @@ impl ReplayHarness {
             None => {
                 let graphs =
                     first_native_component_graphs_for_prompt(&self.fixture, length).unwrap();
-                let graphs = Arc::new(cache.prepare(&self.runtime, graphs, length));
+                let graphs = Arc::new(
+                    cache
+                        .prepare(&self.runtime, graphs, length)
+                        .expect("graphs"),
+                );
                 cache.insert(length, Arc::clone(&graphs));
                 graphs
             }

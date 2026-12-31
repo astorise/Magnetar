@@ -164,7 +164,7 @@ impl ProductionLoadedModel {
         // Checked before anything is bound. Recurrent state is forked from the
         // prefix's committed frontier state, which is exact only when every
         // span is full: a padded row would advance the state past the suffix.
-        let graphs = self.prompt_graphs(span_len)?;
+        let graphs = self.prompt_graphs(&session.request, span_len)?;
         let bindings = if graphs.recurrent {
             if !(prompt - boundary as u64).is_multiple_of(span_len) {
                 return Ok(Some(

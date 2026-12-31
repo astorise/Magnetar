@@ -70,7 +70,7 @@ impl ProductionLoadedModel {
         if !self.runs_spans() {
             return Ok(false);
         }
-        let graphs = self.prompt_graphs(chunk_tokens as u64)?;
+        let graphs = self.graphs_from(&self.graph_cache.clone(), chunk_tokens as u64)?;
         Ok(
             !graphs.recurrent
                 && !graphs.history_input

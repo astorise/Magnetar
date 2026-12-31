@@ -262,10 +262,11 @@ impl ProductionLoadedModel {
             });
         }
         let key = sharing_key(scope, adapter_set);
-        let mut session = self.begin_step_session_in_scope(
+        let mut session = self.begin_step_session_under(
             PromptInput::TokenIds(tokens.to_vec()),
             1,
             Some(key.as_str()),
+            adapter_set,
         )?;
         // The v2 fingerprint is taken under the session's own compatibility, so
         // a lookup matches only a registration built under the same one.
@@ -300,6 +301,8 @@ impl ProductionLoadedModel {
             self.step_cancel(&mut evicted.session)?;
         }
         session.release_pins();
+        // Its rows are computed: no step of it needs the adapter's weights.
+        self.release_adapter(session.session_id());
         self.prefix_store.entries.push(RegisteredPrefix {
             key,
             scope: scope.to_owned(),
@@ -344,6 +347,24 @@ impl ProductionLoadedModel {
     pub fn clear_registered_prefixes(&mut self) -> Result<(), InferenceApiError> {
         let entries = std::mem::take(&mut self.prefix_store.entries);
         for mut entry in entries {
+            self.step_cancel(&mut entry.session)?;
+        }
+        Ok(())
+    }
+
+    /// Cancels the prefixes registered under `adapter_set`.
+    pub(super) fn clear_registered_prefixes_under(
+        &mut self,
+        adapter_set: &AdapterSetId,
+    ) -> Result<(), InferenceApiError> {
+        let (cleared, kept) = std::mem::take(&mut self.prefix_store.entries)
+            .into_iter()
+            .partition(|entry| {
+                let parameters = &entry.session.generation_request().parameters;
+                parameters.adapter_set.as_ref() == Some(adapter_set)
+            });
+        self.prefix_store.entries = kept;
+        for mut entry in cleared as Vec<RegisteredPrefix> {
             self.step_cancel(&mut entry.session)?;
         }
         Ok(())
@@ -573,10 +594,11 @@ impl ProductionLoadedModel {
             });
         }
         let key = sharing.map(|sharing| sharing_key(sharing.scope, sharing.adapter_set));
-        let mut session = self.begin_step_session_in_scope(
+        let mut session = self.begin_step_session_under(
             PromptInput::TokenIds(prompt.to_vec()),
             max_new_tokens,
             key.as_deref(),
+            parameters.adapter_set.as_ref(),
         )?;
         session.set_selection(parameters);
         let outcome = self.run_session_steps(

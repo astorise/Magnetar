@@ -957,7 +957,7 @@ fn spread_prefill(
     spread(&cache);
     let length = rows as u64;
     let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
-    let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+    let graphs = Arc::new(cache.prepare(&runtime, graphs, length).expect("graphs"));
     let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
     let mut plans = graphs
         .prepared_plans(&runtime, &instance, length, &provider)

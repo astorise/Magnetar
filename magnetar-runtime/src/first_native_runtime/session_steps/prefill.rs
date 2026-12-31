@@ -56,7 +56,7 @@ impl ProductionLoadedModel {
                 ),
             });
         }
-        let graphs = self.prompt_graphs(span_len)?;
+        let graphs = self.prompt_graphs(&session.request, span_len)?;
         graphs.follow_revocations(
             &self.runtime,
             &self.instance,
@@ -193,7 +193,7 @@ impl ProductionLoadedModel {
             });
         }
         let prompt = session.prompt_token_count();
-        let graphs = self.prompt_graphs(span_len)?;
+        let graphs = self.prompt_graphs(&session.request, span_len)?;
         // Only the prefill plan follows the pass length; the decode plan the
         // request was prepared with serves every decode step, as it does for
         // the generation loop.
@@ -234,24 +234,45 @@ impl ProductionLoadedModel {
         Ok(())
     }
 
-    /// The prompt's prefill graphs at `length`, shared through the model's
+    /// The prefill graphs of `request` at `length`, shared through the model's
     /// graph cache exactly as the whole-prompt path shares them.
     pub(super) fn prompt_graphs(
         &mut self,
+        request: &GenerationRequest,
         length: u64,
     ) -> Result<Arc<CachedGraphs>, InferenceApiError> {
-        if let Some(graphs) = self.graph_cache.get(length) {
+        let cache = self.graphs_under(request.parameters.adapter_set.as_ref())?;
+        self.graphs_from(&cache, length)
+    }
+
+    /// The model's graph cache for the requests that name `adapter_set`.
+    pub(in crate::first_native_runtime) fn graphs_under(
+        &self,
+        adapter_set: Option<&AdapterSetId>,
+    ) -> Result<ComponentGraphCache, InferenceApiError> {
+        self.graph_cache
+            .under(adapter_set)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    /// The prefill graphs at `length` that `cache` keeps, built if missing.
+    pub(in crate::first_native_runtime) fn graphs_from(
+        &mut self,
+        cache: &ComponentGraphCache,
+        length: u64,
+    ) -> Result<Arc<CachedGraphs>, InferenceApiError> {
+        if let Some(graphs) = cache.get(length) {
             return Ok(graphs);
         }
         let graphs = self.component_prefill_graphs(length)?;
-        let graphs = Arc::new(self.graph_cache.prepare(&self.runtime, graphs, length));
-        self.graph_cache.insert(length, Arc::clone(&graphs));
+        let graphs = Arc::new(cache.prepare(&self.runtime, graphs, length)?);
+        cache.insert(length, Arc::clone(&graphs));
         Ok(graphs)
     }
 
     /// The prefill graphs at `length` as the Component builds them, before
     /// preparation.
-    pub(super) fn component_prefill_graphs(
+    pub(in crate::first_native_runtime) fn component_prefill_graphs(
         &mut self,
         length: u64,
     ) -> Result<FirstNativeComponentGraphs, InferenceApiError> {

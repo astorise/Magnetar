@@ -938,27 +938,7 @@ impl WeightMaterializationTransaction {
                     .insert(staged.allocation);
             }
         }
-        let (artifact, bound_resources) = {
-            let model_instance = runtime
-                .model_instance(instance)
-                .map_err(InferenceApiError::from)?;
-            (
-                model_instance.definition.artifact.clone(),
-                model_instance
-                    .definition
-                    .resource_bindings
-                    .weights
-                    .values()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>(),
-            )
-        };
-        runtime
-            .model_instances_mut()
-            .record_materialization_evidence(
-                instance,
-                MaterializationEvidence::new(artifact, bound_resources),
-            );
+        renew_materialization_evidence(runtime, instance)?;
         let effective_checks = derive_effective_readiness_checks(
             runtime,
             instance,
@@ -987,6 +967,92 @@ impl WeightMaterializationTransaction {
             .mark_ready(instance)
             .map_err(InferenceApiError::from)
     }
+
+    /// Publishes every staged weight on an instance that already serves,
+    /// beside the weights it has: its evidence covers them, and its readiness,
+    /// revision and weight report stay as they are.
+    pub(super) fn publish_beside(
+        self,
+        runtime: &mut Runtime,
+        instance: &ModelInstanceId,
+    ) -> Result<(), InferenceApiError> {
+        let bindings = &mut runtime
+            .model_instances_mut()
+            .instance_mut(instance)?
+            .definition
+            .resource_bindings;
+        for staged in self.staged {
+            bindings.weights.insert(staged.name, staged.resource_id);
+            bindings.memory_allocations.insert(staged.allocation);
+        }
+        renew_materialization_evidence(runtime, instance)
+    }
+}
+
+/// Mints the instance's evidence for the weights it is bound to now.
+fn renew_materialization_evidence(
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+) -> Result<(), InferenceApiError> {
+    let definition = &runtime.model_instance(instance)?.definition;
+    let evidence = MaterializationEvidence::new(
+        definition.artifact.clone(),
+        definition
+            .resource_bindings
+            .weights
+            .values()
+            .cloned()
+            .collect(),
+    );
+    runtime
+        .model_instances_mut()
+        .record_materialization_evidence(instance, evidence);
+    Ok(())
+}
+
+/// Takes the weights `names` off an instance that goes on serving without
+/// them: their bindings, their storage and their memory. Every one is
+/// attempted; the first failure is returned.
+pub(super) fn release_weights(
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    names: &BTreeSet<String>,
+) -> Result<(), InferenceApiError> {
+    let transaction = WeightMaterializationTransaction::begin(runtime, instance)?;
+    let bindings = &mut runtime
+        .model_instances_mut()
+        .instance_mut(instance)?
+        .definition
+        .resource_bindings;
+    let resources: Vec<_> = names
+        .iter()
+        .filter_map(|name| bindings.weights.remove(name))
+        .collect();
+    let mut failure = None;
+    for resource in resources {
+        if let Err(error) = transaction.executor.release_tensor(&resource) {
+            failure.get_or_insert(InferenceApiError::ProviderUnavailable {
+                reason: format!("weight resource '{resource}' was not released: {error}"),
+            });
+        }
+        let allocation = runtime
+            .memory()
+            .tensor_residency(&resource)
+            .and_then(|residency| residency.allocation);
+        runtime.memory_mut().remove_tensor_residency(&resource);
+        if let Some(allocation) = allocation {
+            let _ = runtime.memory_mut().release(allocation);
+            runtime
+                .model_instances_mut()
+                .instance_mut(instance)?
+                .definition
+                .resource_bindings
+                .memory_allocations
+                .remove(&allocation);
+        }
+    }
+    renew_materialization_evidence(runtime, instance)?;
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

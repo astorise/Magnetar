@@ -21,7 +21,7 @@ fn geometry(fixture: &E2eFixture) -> AttentionGeometry {
 fn extend_graph() -> (ExecutionGraph, AttentionGeometry, usize) {
     let model = together_tests::deep_model();
     let graphs = model
-        .verify_graphs(4, ROWS)
+        .verify_graphs(None, 4, ROWS)
         .expect("the Component builds an extend graph");
     let layers = model.fixture.config.architecture.layer_count as usize;
     (graphs.graph.clone(), geometry(&model.fixture), layers)
@@ -141,7 +141,7 @@ fn a_graph_with_anything_else_between_rows_is_not_shared() {
 #[test]
 fn a_provider_must_honour_what_the_graph_asks() {
     let model = together_tests::deep_model();
-    let graphs = model.verify_graphs(4, ROWS).expect("an extend graph");
+    let graphs = model.verify_graphs(None, 4, ROWS).expect("an extend graph");
     let shared = share_decode_graph(&graphs.graph, ROWS, geometry(&model.fixture)).unwrap();
     let runs = |graph: &ExecutionGraph| {
         provider_runs_shared_graph(&model.runtime, &model.provider_binding, graph)

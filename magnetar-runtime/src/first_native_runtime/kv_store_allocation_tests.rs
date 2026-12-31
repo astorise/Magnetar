@@ -965,7 +965,11 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
             Some(graphs) => graphs,
             None => {
                 let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
-                let graphs = Arc::new(graph_cache.prepare(&runtime, graphs, length));
+                let graphs = Arc::new(
+                    graph_cache
+                        .prepare(&runtime, graphs, length)
+                        .expect("graphs"),
+                );
                 graph_cache.insert(length, Arc::clone(&graphs));
                 graphs
             }

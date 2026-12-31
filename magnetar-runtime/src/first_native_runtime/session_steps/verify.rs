@@ -75,6 +75,7 @@ impl ProductionLoadedModel {
     /// invocation or validation failure is never a silent fallback.
     pub(super) fn verify_graphs(
         &self,
+        adapter_set: Option<&AdapterSetId>,
         cached_token_count: u64,
         length: u64,
     ) -> Result<Arc<CachedExtendGraph>, InferenceApiError> {
@@ -83,7 +84,7 @@ impl ProductionLoadedModel {
         // context bound is checked for this pass on every call, not only
         // when the graph is built. Refusal happens before any cache change.
         self.check_extend_position_limit(cached_token_count, length)?;
-        self.verify_graphs_with(cached_token_count, length, |position, rows| {
+        self.verify_graphs_with(adapter_set, cached_token_count, length, |position, rows| {
             self.component_extend_graph(position, rows)
         })
     }
@@ -125,11 +126,13 @@ impl ProductionLoadedModel {
     /// so a Component's graph can be substituted without a real Component.
     pub(super) fn verify_graphs_with(
         &self,
+        adapter_set: Option<&AdapterSetId>,
         cached_token_count: u64,
         length: u64,
         build: impl Fn(u64, u64) -> Result<ExecutionGraph, InferenceApiError>,
     ) -> Result<Arc<CachedExtendGraph>, InferenceApiError> {
-        if let Some(graphs) = self.graph_cache.get_extend(length) {
+        let cache = self.graphs_under(adapter_set)?;
+        if let Some(graphs) = cache.get_extend(length) {
             return Ok(graphs);
         }
         let graph = build(cached_token_count, length)?;
@@ -151,8 +154,8 @@ impl ProductionLoadedModel {
                 ),
             });
         }
-        let graphs = Arc::new(self.graph_cache.prepare_extend(&self.runtime, graph));
-        self.graph_cache.insert_extend(length, Arc::clone(&graphs));
+        let graphs = Arc::new(cache.prepare_extend(&self.runtime, graph)?);
+        cache.insert_extend(length, Arc::clone(&graphs));
         Ok(graphs)
     }
 
@@ -273,7 +276,8 @@ impl ProductionLoadedModel {
         self.runtime
             .kv_cache_can_append(&committed.cache, length as u32)?;
         let capacity = committed_store_capacity(&self.runtime, &committed)?;
-        let graphs = self.verify_graphs(start, length)?;
+        let adapter_set = session.request.parameters.adapter_set.as_ref();
+        let graphs = self.verify_graphs(adapter_set, start, length)?;
         // The model cache revalidates this plan's bindings and live guards on
         // every pass. The absolute position is supplied at execution below,
         // so equal-length passes share both graph and prepared plan safely.

@@ -55,6 +55,26 @@ pub(crate) struct ComponentGraphCache {
     /// operator's diagnostic reason, retained beside the fusion slot it
     /// emptied. `None` under the default policy, which disables nothing.
     pub(in crate::first_native_runtime) fusion_disabled_reason: Arc<Mutex<Option<String>>>,
+    /// The adapter this cache's graphs carry; `None` for the base model's.
+    adapter: Option<Arc<AdapterGraphs>>,
+    /// The caches of the model's adapters, by adapter set. Each shares every
+    /// setting above and keeps its own graphs.
+    adapters: Arc<Mutex<std::collections::BTreeMap<AdapterSetId, ComponentGraphCache>>>,
+}
+
+/// The refusal of a request whose adapter's weights are not on the Device.
+pub(crate) fn adapter_not_ready(set: &AdapterSetId) -> InferenceApiError {
+    InferenceApiError::AdapterActivationFailed {
+        reason: format!("adapter set '{}' is not on this model", set.as_str()),
+    }
+}
+
+/// What an adapter adds to a graph of the model.
+pub(crate) struct AdapterGraphs {
+    pub(in crate::first_native_runtime) set: AdapterSetId,
+    /// By the edge of the base weight.
+    pub(in crate::first_native_runtime) targets:
+        std::collections::BTreeMap<TensorEdgeId, crate::low_rank::LowRankWeights>,
 }
 
 /// The graph rewrites (fusions and graph passes) the graph gate checked. A
@@ -789,11 +809,76 @@ impl ComponentGraphCache {
         entries.push_back((key, graphs));
     }
 
+    /// Forgets every cached graph, the adapters' included.
+    fn forget_graphs(&self) {
+        self.entries.lock().unwrap().clear();
+        for cache in self.adapters.lock().unwrap().values() {
+            cache.entries.lock().unwrap().clear();
+        }
+    }
+
+    /// The cache of the graphs that carry `adapter_set`: this one when the
+    /// set is the base model's. Refused for an adapter whose weights are not
+    /// on the Device: its requests never run without it.
+    pub(crate) fn under(
+        &self,
+        adapter_set: Option<&AdapterSetId>,
+    ) -> Result<std::borrow::Cow<'_, Self>, InferenceApiError> {
+        match AdapterSetId::effective(adapter_set) {
+            None => Ok(std::borrow::Cow::Borrowed(self)),
+            Some(set) => {
+                let adapters = self.adapters.lock().unwrap();
+                let cache = adapters.get(set).cloned();
+                cache
+                    .map(std::borrow::Cow::Owned)
+                    .ok_or_else(|| adapter_not_ready(set))
+            }
+        }
+    }
+
+    /// Builds graphs that carry `adapter` from now on, beside the others.
+    pub(crate) fn add_adapter(&self, adapter: AdapterGraphs) {
+        let set = adapter.set.clone();
+        let cache = Self {
+            entries: Arc::default(),
+            adapters: Arc::default(),
+            adapter: Some(Arc::new(adapter)),
+            ..self.clone()
+        };
+        self.adapters.lock().unwrap().insert(set, cache);
+    }
+
+    /// Forgets the graphs of an adapter whose weights leave the Device.
+    pub(crate) fn remove_adapter(&self, set: &AdapterSetId) {
+        self.adapters.lock().unwrap().remove(set);
+    }
+
+    /// `graph` with this cache's adapter, checked by the graph gate, and the
+    /// number of nodes added. Unlike a fusion, a refused adapter is an error:
+    /// the graph without it is another model.
+    fn adapt(&self, graph: ExecutionGraph) -> Result<(ExecutionGraph, usize), InferenceApiError> {
+        let Some(adapter) = &self.adapter else {
+            return Ok((graph, 0));
+        };
+        let refused = |reason: String| InferenceApiError::AdapterActivationFailed {
+            reason: format!("adapter set '{}': {reason}", adapter.set.as_str()),
+        };
+        let (adapted, added) =
+            crate::low_rank::apply_low_rank(&graph, adapter.set.as_str(), &adapter.targets)
+                .map_err(|refusal| refused(refusal.to_string()))?;
+        crate::graph_passes::publish_rewrite(&graph, adapted, shared_initial_operator_catalog())
+            .map(|adapted| (adapted, added))
+            .map_err(|rejection| refused(format!("{rejection:?}")))
+    }
+
     /// Forgets the plans cached under any other set of pins than `in_force`.
     pub(crate) fn retain_plans(&self, in_force: KernelPinSetId) {
         fn keep<T>(cache: &PlanCache<T>, in_force: KernelPinSetId) {
             let mut entries = cache.lock().unwrap();
             entries.retain(|(key, _)| key.pin_set == in_force);
+        }
+        for cache in self.adapters.lock().unwrap().values() {
+            cache.retain_plans(in_force);
         }
         for (_, graphs) in self.entries.lock().unwrap().iter() {
             match graphs {
@@ -853,7 +938,7 @@ impl ComponentGraphCache {
     /// fused and unfused graphs.
     pub(crate) fn set_fusion_provider(&self, provider: Option<ProviderBinding>) {
         *self.fusion.lock().unwrap() = provider;
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     /// Sets the fusion Provider under `tuning`'s targeted disables
@@ -891,7 +976,7 @@ impl ComponentGraphCache {
     pub(crate) fn set_tensor_parallel(&self, enabled: bool) {
         self.tensor_parallel
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     pub(crate) fn layer_placement(&self) -> Option<Arc<crate::layer_placement::LayerPlacement>> {
@@ -905,19 +990,19 @@ impl ComponentGraphCache {
         placement: Option<crate::layer_placement::LayerPlacement>,
     ) {
         *self.layer_placement.lock().unwrap() = placement.map(Arc::new);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     pub(crate) fn set_history_prefill_contract(&self, enabled: bool) {
         self.history_prefill_contract
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     pub(crate) fn set_extend_graph_export(&self, present: bool) {
         self.extend_graph_export
             .store(present, std::sync::atomic::Ordering::Relaxed);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     pub(crate) fn supports_extend_graph(&self) -> bool {
@@ -987,14 +1072,14 @@ impl ComponentGraphCache {
     pub(crate) fn set_prefill_chunk(&self, chunk: u64) {
         self.prefill_chunk
             .store(chunk, std::sync::atomic::Ordering::Relaxed);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     /// Sets the prompt buckets; empty turns bucketing off. Forgets every
     /// cached graph, like [`Self::set_fusion_provider`].
     pub(crate) fn set_prefill_buckets(&self, buckets: Vec<u64>) {
         *self.prefill_buckets.lock().unwrap() = buckets;
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     /// Freshly built graphs of `graph_length` prefill rows, ready to cache:
@@ -1010,7 +1095,7 @@ impl ComponentGraphCache {
         runtime: &Runtime,
         graphs: FirstNativeComponentGraphs,
         graph_length: u64,
-    ) -> CachedGraphs {
+    ) -> Result<CachedGraphs, InferenceApiError> {
         self.prepare_with_gather(runtime, graphs, graph_length, true)
     }
 
@@ -1020,9 +1105,10 @@ impl ComponentGraphCache {
         &self,
         runtime: &Runtime,
         graph: ExecutionGraph,
-    ) -> CachedExtendGraph {
+    ) -> Result<CachedExtendGraph, InferenceApiError> {
+        let (graph, _) = self.adapt(graph)?;
         let graph = self.optimize_extend(runtime, graph);
-        CachedExtendGraph::new(graph)
+        Ok(CachedExtendGraph::new(graph))
     }
 
     pub(super) fn prepare_with_gather(
@@ -1031,8 +1117,8 @@ impl ComponentGraphCache {
         graphs: FirstNativeComponentGraphs,
         graph_length: u64,
         gather_logits_row: bool,
-    ) -> CachedGraphs {
-        let mut graphs = self.optimize(runtime, graphs);
+    ) -> Result<CachedGraphs, InferenceApiError> {
+        let mut graphs = self.optimize(runtime, self.adapt_pair(graphs)?);
         let gathered = (gather_logits_row && !self.tensor_parallel())
             .then(|| {
                 crate::first_native_runtime::prefill_buckets::insert_logits_row_gather(
@@ -1050,7 +1136,21 @@ impl ComponentGraphCache {
         cached.serves_longer_prompts = !self.tensor_parallel()
             && !self.history_prefill_enabled()
             && self.prefill_chunk() == graph_length;
-        cached
+        Ok(cached)
+    }
+
+    /// [`Self::adapt`] over a prefill and a decode graph.
+    pub(in crate::first_native_runtime) fn adapt_pair(
+        &self,
+        mut graphs: FirstNativeComponentGraphs,
+    ) -> Result<FirstNativeComponentGraphs, InferenceApiError> {
+        let (prefill, added) = self.adapt(graphs.prefill)?;
+        graphs.prefill = prefill;
+        graphs.prefill_node_count += added;
+        let (decode, added) = self.adapt(graphs.decode)?;
+        graphs.decode = decode;
+        graphs.decode_node_count += added;
+        Ok(graphs)
     }
 
     /// Applies every fusion the fusion Provider currently advertises to
@@ -1098,7 +1198,7 @@ impl ComponentGraphCache {
     pub(crate) fn set_graph_passes(&self, enabled: bool) {
         self.graph_passes
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
-        self.entries.lock().unwrap().clear();
+        self.forget_graphs();
     }
 
     /// What the graph gate did with the rewrites of the graphs built so far.

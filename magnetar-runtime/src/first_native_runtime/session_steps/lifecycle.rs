@@ -24,10 +24,24 @@ impl ProductionLoadedModel {
         max_new_tokens: usize,
         scope: Option<&str>,
     ) -> Result<FirstNativeStepSession, InferenceApiError> {
+        self.begin_step_session_under(prompt, max_new_tokens, scope, None)
+    }
+
+    /// [`Self::begin_step_session_in_scope`] with an adapter registered on the
+    /// model ([`Self::register_adapter`]).
+    pub fn begin_step_session_under(
+        &mut self,
+        prompt: PromptInput,
+        max_new_tokens: usize,
+        scope: Option<&str>,
+        adapter_set: Option<&AdapterSetId>,
+    ) -> Result<FirstNativeStepSession, InferenceApiError> {
+        let mut parameters = GenerationParameters::greedy();
+        parameters.adapter_set = adapter_set.cloned();
         self.begin_request_session(
             ProductionGenerationRequest {
                 prompt,
-                parameters: GenerationParameters::greedy(),
+                parameters,
                 stop_conditions: StopConditions::default(),
                 max_new_tokens: Some(max_new_tokens),
                 max_generation_millis: None,
@@ -284,6 +298,7 @@ impl ProductionLoadedModel {
         session.phase = FirstNativeStepPhase::Closed;
         session.committed.clear();
         session.release_pins();
+        self.release_adapter(&session.session);
         let closed = close_inference_session(&mut self.runtime, &session.session);
         let forgotten = if closed.is_ok() {
             self.runtime

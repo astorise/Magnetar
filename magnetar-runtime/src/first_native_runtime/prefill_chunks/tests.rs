@@ -215,6 +215,7 @@ fn the_chunk_graph_plan_serves_longer_prompts() {
         let graphs = first_native_component_graphs_for_prompt(&fixture, 4).expect("graphs build");
         cache
             .prepare(&runtime, graphs, 4)
+            .expect("graphs")
             .prepared_plans(&runtime, &instance, 4, &provider)
             .expect("plans prepare")
     };

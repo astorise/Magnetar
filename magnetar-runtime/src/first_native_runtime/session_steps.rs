@@ -162,12 +162,10 @@ impl FirstNativeStepSession {
     }
 
     /// Sets the parameters this session's tokens are selected under: those of
-    /// the request it serves.
+    /// the request it serves. The adapter is not one of them: the session was
+    /// begun with it, and its K/V are labelled with it.
     pub(crate) fn set_selection(&mut self, parameters: &GenerationParameters) {
         self.selection = parameters.clone();
-        // The session's own request decides which adapter its committed K/V is
-        // labelled with, so it must name the adapter set the tokens run under.
-        self.request.parameters.adapter_set = parameters.adapter_set.clone();
     }
 
     /// The request the session commits its K/V under (tests read its adapter).

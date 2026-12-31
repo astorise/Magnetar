@@ -138,10 +138,6 @@ fn add_branch(
             Some(OperatorAttributeValue::Boolean(true))
         )
     };
-    let split = matches!(
-        projection.attributes.get(TENSOR_PARALLEL_ATTRIBUTE),
-        Some(OperatorAttributeValue::String(kind)) if kind == "row"
-    );
     let ([rows, _], [inputs, outputs]) = (
         input.descriptor.shape.dimensions.as_slice(),
         weight.descriptor.shape.dimensions.as_slice(),
@@ -150,9 +146,7 @@ fn add_branch(
     };
     if transposed("transpose_a")
         || transposed("transpose_b")
-        || split
         || output.aliasing != TensorAliasing::None
-        || output.kv_cache.is_some()
         || output.prefix_cache.is_some()
         || output.recurrent_state.is_some()
     {
@@ -195,6 +189,8 @@ fn add_branch(
         let mut edge = output.clone();
         edge.id = id.clone();
         edge.logical_tensor_id = id.as_str().into();
+        // The session's history is the sum, under the output's own name.
+        edge.kv_cache = None;
         if let Some(columns) = columns {
             edge.descriptor.shape = ShapeDescriptor::new([*rows, columns]);
         }

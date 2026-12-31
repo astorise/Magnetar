@@ -10,6 +10,7 @@
 
 use crate::ProductionArtifactPayloadSource;
 use crate::ProviderExecutionResult;
+use crate::adapter::AdapterSetId;
 use crate::affinity::*;
 use crate::batching::*;
 use crate::cli_boundary::*;
@@ -128,6 +129,8 @@ mod routing_e2e_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod adapters;
 mod chat_session;
 mod component_graphs;
 mod conformance_report;
@@ -193,6 +196,8 @@ mod shared_decode;
 mod text_deltas;
 mod weights;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use adapters::{LoraAdapter, LoraWeights};
 pub use chat_session::*;
 pub use component_graphs::*;
 pub use conformance_report::*;

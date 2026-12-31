@@ -44,6 +44,7 @@ pub mod generation;
 pub use magnetar_engine::graph_builder_capability;
 pub use magnetar_graph::graph_fusion;
 pub use magnetar_graph::graph_passes;
+pub use magnetar_graph::low_rank;
 pub mod inference_api;
 pub mod inference_state;
 pub mod inference_state_recurrent;

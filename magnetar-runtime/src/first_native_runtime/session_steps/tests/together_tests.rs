@@ -165,7 +165,7 @@ pub(super) fn break_shared_graph(model: &mut ProductionLoadedModel, rows: u64) {
     use crate::first_native_runtime::dispatch::AttentionGeometry;
     let geometry = AttentionGeometry::from(&model.fixture.config.architecture);
     model
-        .verify_graphs(4, rows)
+        .verify_graphs(None, 4, rows)
         .expect("the extend graph")
         .shared(|graph| {
             let mut shared = crate::first_native_runtime::shared_decode::share_decode_graph(
@@ -263,15 +263,25 @@ fn histories_in_another_precision_decode_alone() {
 #[test]
 fn each_adapter_set_gets_its_own_pass() {
     let mut model = deep_model();
+    let adapter = register(&mut model, 'a');
     let prompt = prompt_tokens(&mut model, "abcdefgh");
-    let expected = uncached_token_ids(&mut model, &prompt, 2);
-    let specs = [None, Some(()), None, Some(()), None].map(|adapter| {
+    let expected = [None, Some(&adapter)].map(|set| {
+        let mut session = model
+            .begin_step_session_under(PromptInput::TokenIds(prompt.clone()), 2, None, set)
+            .expect("session begins");
+        let logits = model.step_prefill(&mut session).expect("prefill");
+        decode_greedily(&mut model, &mut session, logits, 2)
+    });
+    let specs = [None, Some(()), None, Some(()), None].map(|adapted| {
         let mut spec = spec_for(0, &prompt, 4, None);
-        if adapter.is_some() {
-            spec.parameters = spec.parameters.with_adapter_set(serving_adapter());
+        if adapted.is_some() {
+            spec.parameters = spec.parameters.with_adapter_set(adapter.clone());
         }
         spec
     });
+    let expected = specs
+        .each_ref()
+        .map(|spec| &expected[usize::from(spec.parameters.adapter_set.is_some())]);
     for (count, passes, alone) in [(5, 2, 0), (4, 2, 0), (3, 1, 1), (2, 0, 2)] {
         let ids: Vec<_> = (1..=count).map(ServingSessionId::new).collect();
         let specs = ids.iter().zip(&specs).map(|(id, spec)| {
@@ -285,7 +295,7 @@ fn each_adapter_set_gets_its_own_pass() {
             StepOutcome::Token(token) => token,
             other => panic!("{other:?}"),
         };
-        for id in &ids {
+        for (id, expected) in ids.iter().zip(&expected) {
             let whole = PrefillChunk {
                 session: *id,
                 start_position: 0,
@@ -297,7 +307,7 @@ fn each_adapter_set_gets_its_own_pass() {
         }
         let ran = executor.decode_together(&ids);
         assert_eq!(executor.shared_passes, passes, "{count} sessions");
-        for id in &ids {
+        for (id, expected) in ids.iter().zip(&expected) {
             let second = match ran.get(id) {
                 Some(millis) => executor.select_decoded(*id, *millis),
                 None => executor.decode(*id),

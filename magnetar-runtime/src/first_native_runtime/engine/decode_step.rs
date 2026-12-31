@@ -13,16 +13,31 @@ impl E2eRuntimeModelExecutionEngine {
         }
     }
 
+    /// The cache of the graphs `request` runs: its adapter's, or the base
+    /// model's. A request whose adapter is not there is refused, never run
+    /// without it.
+    fn graphs_under(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<Option<std::borrow::Cow<'_, ComponentGraphCache>>, InferenceApiError> {
+        let adapter_set = request.parameters.adapter_set.as_ref();
+        match &self.graph_cache {
+            Some(cache) => cache.under(adapter_set).map(Some),
+            None => match AdapterSetId::effective(adapter_set) {
+                None => Ok(None),
+                Some(set) => Err(adapter_not_ready(set)),
+            },
+        }
+    }
+
     pub(super) fn component_graphs_for_length(
         &self,
         runtime: &Runtime,
+        request: &GenerationRequest,
         graph_length: u64,
     ) -> Result<Arc<CachedGraphs>, InferenceApiError> {
-        if let Some(graphs) = self
-            .graph_cache
-            .as_ref()
-            .and_then(|cache| cache.get(graph_length))
-        {
+        let cache = self.graphs_under(request)?;
+        if let Some(graphs) = cache.as_ref().and_then(|cache| cache.get(graph_length)) {
             return Ok(graphs);
         }
         let graphs = match &self.component_digest {
@@ -39,8 +54,8 @@ impl E2eRuntimeModelExecutionEngine {
         .map_err(|error| InferenceApiError::GraphPlanningFailed {
             reason: error.to_string(),
         })?;
-        Ok(Arc::new(match &self.graph_cache {
-            Some(cache) => cache.prepare(runtime, graphs, graph_length),
+        Ok(Arc::new(match &cache {
+            Some(cache) => cache.prepare(runtime, graphs, graph_length)?,
             None => CachedGraphs::new(graphs),
         }))
     }
@@ -48,6 +63,7 @@ impl E2eRuntimeModelExecutionEngine {
     pub(super) fn component_graphs_for_history_position(
         &self,
         runtime: &Runtime,
+        request: &GenerationRequest,
         baseline: &Arc<CachedGraphs>,
         prompt_tokens: u64,
         position: u64,
@@ -72,8 +88,8 @@ impl E2eRuntimeModelExecutionEngine {
             .map_err(|error| InferenceApiError::GraphPlanningFailed {
                 reason: error.to_string(),
             })?;
-        let graphs = Arc::new(match &self.graph_cache {
-            Some(cache) => cache.prepare(runtime, graphs, prompt_tokens),
+        let graphs = Arc::new(match &self.graphs_under(request)? {
+            Some(cache) => cache.prepare(runtime, graphs, prompt_tokens)?,
             None => CachedGraphs::new(graphs),
         });
         if semantic_graph_fingerprint(&graphs.prefill)
@@ -100,7 +116,7 @@ impl E2eRuntimeModelExecutionEngine {
         self.validate_kv_request_owner(request)?;
         let prompt_tokens = request.input_token_ids.len() as u64;
         let graph_length = self.prefill_graph_length(prompt_tokens);
-        let baseline = self.component_graphs_for_length(runtime, graph_length)?;
+        let baseline = self.component_graphs_for_length(runtime, request, graph_length)?;
         if !super::super::kv_history_inputs::has_history_inputs(&baseline.decode) {
             return Ok(());
         }
@@ -151,6 +167,7 @@ impl E2eRuntimeModelExecutionEngine {
         }
         let next = self.component_graphs_for_history_position(
             runtime,
+            request,
             &baseline,
             prompt_tokens,
             position,
@@ -167,6 +184,7 @@ impl E2eRuntimeModelExecutionEngine {
             })?;
         let previous = self.component_graphs_for_history_position(
             runtime,
+            request,
             &baseline,
             prompt_tokens,
             previous_position,

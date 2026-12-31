@@ -1,6 +1,7 @@
 //! Tests of the production prefix-reuse and speculation path. They run on the
 //! real Qwen Component fixture over Reference CPU, as the step-API tests do.
 
+use super::super::adapters::tests::{adapter_id, register};
 use super::super::production::*;
 use super::super::session_steps::greedy_token_from_logits;
 use super::super::tests::*;
@@ -9,7 +10,6 @@ use crate::prefix_cache::lookup_model::{IndexedPrefix, LookupCost, TrieIndex};
 use crate::prefix_cache::{PREFIX_FINGERPRINT_VERSION, PrefixCacheCompatibility};
 use crate::speculative_generation::SpeculationSettings;
 use crate::tokenizer::{FixtureTokenizer, SpecialToken, SpecialTokenKind, Tokenizer};
-use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision};
 use std::hint::black_box;
 use std::ops::ControlFlow;
 use std::time::Instant;
@@ -159,13 +159,7 @@ fn speculative(k: usize) -> SpeculationSettings {
 }
 
 fn adapter(nibble: char) -> AdapterSetId {
-    let digest = AdapterDigest::parse(format!("sha256:{}", nibble.to_string().repeat(64)))
-        .expect("digest is valid");
-    AdapterSetId::from_adapters([AdapterArtifactId::new(
-        AdapterName::new("lora-a").expect("name is valid"),
-        AdapterRevision::new("r1").expect("revision is valid"),
-        digest,
-    )])
+    AdapterSetId::from_adapters([adapter_id(nibble)])
 }
 
 // -- Parameter validation and refusals (no model needed) ---------------------
@@ -491,6 +485,7 @@ fn reuse_with_speculation_matches_the_loop_and_counts_the_hit() {
 #[test]
 fn a_prefix_is_never_shared_across_scopes_or_adapter_sets() {
     let mut model = loaded_model();
+    register(&mut model, 'a');
     let full = prompt_tokens(&mut model, "abcdefgh");
     let expected = baseline(&mut model, &full, 3);
     let boundary = full.len() - 2;
@@ -560,8 +555,8 @@ fn a_registered_prefix_that_is_not_the_prompts_prefix_is_not_reused() {
 #[test]
 fn a_prefix_registered_under_an_adapter_set_is_reused_and_matches_generate() {
     let mut model = loaded_model();
+    let set = register(&mut model, 'a');
     let full = prompt_tokens(&mut model, "abcdefgh");
-    let set = adapter('a');
     let expected = generate_with(
         &mut model,
         &full,
@@ -596,6 +591,8 @@ fn a_prefix_registered_under_an_adapter_set_is_reused_and_matches_generate() {
 #[test]
 fn a_different_adapter_set_or_none_against_some_is_a_counted_false_match() {
     let mut model = loaded_model();
+    register(&mut model, 'a');
+    register(&mut model, 'b');
     let full = prompt_tokens(&mut model, "abcdefgh");
     let boundary = full.len() - 2;
     let base = baseline(&mut model, &full, 3);
@@ -663,6 +660,7 @@ fn a_different_adapter_set_or_none_against_some_is_a_counted_false_match() {
 #[test]
 fn the_step_path_serves_an_adapter_set_and_keeps_its_kv_identity() {
     let mut model = loaded_model();
+    register(&mut model, 'a');
     let full = prompt_tokens(&mut model, "abcdefgh");
     let expected = generate_with(
         &mut model,
@@ -1809,28 +1807,25 @@ fn a_prefix_reused_by_a_request_outlives_the_unused_ones_when_the_store_is_full(
 #[test]
 fn a_step_session_under_an_adapter_set_labels_its_kv_with_that_adapter() {
     let mut model = loaded_model();
+    let set = register(&mut model, 'a');
     let full = prompt_tokens(&mut model, "abcdefgh");
-    let parameters = GenerationParameters::greedy().with_adapter_set(adapter('a'));
-    let mut session = model
-        .begin_step_session_in_scope(PromptInput::TokenIds(full), 2, None)
-        .expect("session");
-    // Before the selection is set the session is a base-model session.
-    assert_eq!(
-        model
-            .execution_engine
-            .kv_compatibility(session.request_for_tests())
-            .adapter,
-        None
-    );
-    session.set_selection(&parameters);
-    assert_eq!(
-        model
-            .execution_engine
-            .kv_compatibility(session.request_for_tests())
-            .adapter,
-        Some(adapter('a')),
-        "committed K/V must carry the adapter the session runs under"
-    );
+    for adapter in [None, Some(&set)] {
+        let mut session = model
+            .begin_step_session_under(PromptInput::TokenIds(full.clone()), 2, None, adapter)
+            .expect("session");
+        // How the tokens are selected changes nothing to what computes them.
+        session.set_selection(&GenerationParameters::greedy());
+        assert_eq!(
+            model
+                .execution_engine
+                .kv_compatibility(session.request_for_tests())
+                .adapter
+                .as_ref(),
+            adapter,
+            "committed K/V must carry the adapter the session runs under"
+        );
+        model.step_cancel(&mut session).expect("ends");
+    }
 }
 
 // -- Tokenizer identity, KV layout and template -------------------------------

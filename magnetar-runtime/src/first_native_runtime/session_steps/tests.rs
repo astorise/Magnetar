@@ -2,13 +2,13 @@
 //!
 //! Shared fixtures live in `first_native_runtime/tests.rs`.
 
+use super::super::adapters::tests::{adapter_id, register};
 use super::super::production::*;
 use super::super::tests::*;
 use super::serving::*;
 use super::*;
 use crate::generation::EosOutputPolicy;
 use crate::speculative_generation::SpeculationSettings;
-use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId};
 
 mod arrivals_tests;
 mod held_pins_tests;
@@ -366,13 +366,7 @@ fn serving_wide_head_config() -> FirstNativeModelConfig {
 /// An adapter set no session of these tests is computed under except the
 /// refused ones: the serving path must reject it, not share under it.
 fn serving_adapter() -> AdapterSetId {
-    let digest =
-        AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).expect("digest is valid");
-    AdapterSetId::from_adapters([AdapterArtifactId::new(
-        AdapterName::new("lora-a").expect("name is valid"),
-        AdapterRevision::new("r1").expect("revision is valid"),
-        digest,
-    )])
+    AdapterSetId::from_adapters([adapter_id('a')])
 }
 
 #[test]
