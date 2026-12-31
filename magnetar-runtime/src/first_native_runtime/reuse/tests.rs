@@ -159,8 +159,10 @@ fn generate_with(
         .expect("generation succeeds")
 }
 
-/// Drafts after one repeated token: the fixture's short answers repeat no
-/// longer run.
+/// Drafts after one repeated token, where a request drafts after three by
+/// default: the fixture's short answers repeat no longer run, and these tests
+/// are about passes with drafts. The default source has a test of its own,
+/// `the_default_source_gives_the_loops_tokens`.
 fn speculative(k: usize) -> SpeculationSettings {
     SpeculationSettings {
         enabled: true,
