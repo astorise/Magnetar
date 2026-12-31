@@ -5,4 +5,4 @@
 
 ## 2. Measurement
 
-- [ ] 2.1 Measure a service on a GPU with 1 to 8 clients before and after: throughput, and the time lost to passes that were not replayed.
+- [x] 2.1 Measure a service on a GPU with 1 to 8 clients before and after: throughput, and the time lost to passes that were not replayed.
