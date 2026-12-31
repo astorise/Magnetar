@@ -2358,7 +2358,7 @@ jobs:
           dir="$RUNNER_TEMP/qualification-reports/speculation"
           mkdir -p "$dir"
           export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_speculation_changes_no_token -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_speculation -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
       - name: GPU peer-to-peer readiness, again (diagnostic)
         # The readiness printed at the start, repeated where the job's log
         # tail keeps it.

@@ -113,34 +113,61 @@ fn a_prompt_longer_than_the_buckets_leaves_nothing_in_the_pool() {
     }
 }
 
-/// A graph that takes no logits gather gives the logits of every row, padding
-/// included: a padded prompt is answered from its own last one.
+/// The logits of a prompt of `tokens` tokens, run in passes of at most `most`
+/// rows.
+fn logits_in_passes(model: &mut ProductionLoadedModel, tokens: usize, most: usize) -> Vec<u32> {
+    let mut session = model
+        .begin_step_session(prompt(tokens).prompt, 5)
+        .expect("a session");
+    let logits = if tokens <= most {
+        model.step_prefill(&mut session).expect("prefill")
+    } else {
+        session.span_length = Some(most as u64);
+        let mut last = None;
+        for first in (0..tokens).step_by(most) {
+            assert!(last.is_none(), "only the last pass gives logits");
+            let rows = most.min(tokens - first) as u64;
+            last = model.step_prefill_span(&mut session, rows).expect("a pass");
+        }
+        last.expect("the logits of the prompt")
+    };
+    model.close_step_session(&mut session).expect("closed");
+    bits(&logits)
+}
+
+/// A padded prompt has the very logits of its exact length, in one pass and in
+/// several, on the graphs that are run by default, which compute one row of
+/// logits, and on those that take no gather and give the logits of every row,
+/// padding included.
 #[test]
 fn a_padded_prompt_is_answered_from_its_own_last_row() {
     let mut exact = loaded_model();
     exact.set_prefill_buckets(Vec::new());
-    let mut model = loaded_model();
-    model.set_prefill_buckets(BUCKETS.to_vec());
-    model.graph_cache.set_served_chunk(8);
-    for length in [4, 8] {
-        let graphs = model.component_prefill_graphs(length).expect("it builds");
-        let every_row = CachedGraphs::new(graphs);
-        assert!(!every_row.logits_row);
-        model.graph_cache.insert(length, Arc::new(every_row));
+    for one_row in [true, false] {
+        let mut model = loaded_model();
+        model.set_prefill_buckets(BUCKETS.to_vec());
+        model.graph_cache.set_served_chunk(8);
+        model.graph_cache.set_served_splits(true);
+        for length in [2, 4, 8] {
+            if one_row {
+                let graphs = model.prompt_graphs(length).expect("it builds");
+                assert!(graphs.logits_row);
+            } else {
+                let graphs = model.component_prefill_graphs(length).expect("it builds");
+                let every_row = CachedGraphs::new(graphs);
+                assert!(!every_row.logits_row);
+                model.graph_cache.insert(length, Arc::new(every_row));
+            }
+        }
+        for tokens in [3, 5, 6, 7, 8, 9, 11, 13, 16, 18] {
+            let expected = logits_in_passes(&mut exact, tokens, tokens);
+            let padded = logits_in_passes(&mut model, tokens, 8);
+            assert_eq!(padded, expected, "{tokens} tokens, one row: {one_row}");
+        }
+        let mut kept = model.graph_cache.prompt_lengths();
+        kept.sort_unstable();
+        assert_eq!(kept, [2, 4, 8], "no graph of an exact length");
     }
-    let logits = |model: &mut ProductionLoadedModel, tokens| {
-        let mut session = model
-            .begin_step_session(prompt(tokens).prompt, 5)
-            .expect("a session");
-        let logits = model.step_prefill(&mut session).expect("prefill");
-        model.close_step_session(&mut session).expect("closed");
-        bits(&logits)
-    };
-    for tokens in [3, 5, 6, 7, 8] {
-        let expected = logits(&mut exact, tokens);
-        assert_eq!(logits(&mut model, tokens), expected, "{tokens} tokens");
-    }
-    assert_eq!(model.graph_cache.prompt_lengths(), [4, 8]);
 }
 
 /// No pass has more rows than the model knows positions, and a model that does

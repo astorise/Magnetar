@@ -832,6 +832,7 @@ impl E2eRuntimeModelExecutionEngine {
             return Ok(None);
         }
         let events_before = node_events.len();
+        let open = OpenCapture(&*executor);
         // Nothing is downloaded while capturing.
         let executed = execute_first_native_graph_with_resident_input(
             runtime,
@@ -854,16 +855,19 @@ impl E2eRuntimeModelExecutionEngine {
         );
         let end_clock = runtime.phase_ledger().clock();
         let captured = match executed {
-            Ok(output) => match executor.end_step_capture() {
-                Ok(capture) => Some((capture, output)),
-                Err(error) => {
-                    trace_step_capture("capture not ended", error);
-                    None
+            Ok(output) => {
+                std::mem::forget(open);
+                match executor.end_step_capture() {
+                    Ok(capture) => Some((capture, output)),
+                    Err(error) => {
+                        trace_step_capture("capture not ended", error);
+                        None
+                    }
                 }
-            },
+            }
             Err(error) => {
                 trace_step_capture("captured step failed", format!("{error:?}"));
-                executor.abort_step_capture();
+                drop(open);
                 None
             }
         };
@@ -928,6 +932,22 @@ impl E2eRuntimeModelExecutionEngine {
             }
         }
         transaction.commit(runtime, &state.cache)
+    }
+}
+
+/// A capture that a Provider has begun, discarded when dropped. A step that
+/// panics would otherwise leave the Provider capturing whatever runs next.
+struct OpenCapture<'a>(&'a dyn ProviderExecutionApi);
+
+impl Drop for OpenCapture<'_> {
+    fn drop(&mut self) {
+        let abort = std::panic::AssertUnwindSafe(|| self.0.abort_step_capture());
+        if std::thread::panicking() {
+            // A second panic would end the process.
+            let _ = std::panic::catch_unwind(abort);
+        } else {
+            abort();
+        }
     }
 }
 
