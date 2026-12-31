@@ -411,9 +411,9 @@ fn a_model_that_verifies_no_drafts_answers_without_them() {
 /// whole answer and says so.
 #[test]
 fn a_recurrent_model_answers_without_drafts() {
-    let mut model = loaded_model_over(&hybrid_canonical_fixture(2));
-    let plain = alone(&mut model, request("abcdefgh", 8)).tokens();
-    let speculative = speculative(request("abcdefgh", 8));
+    let mut model = loaded_model_over(hybrid_canonical_fixture(2));
+    let plain = alone(&mut model, request("hi", 8)).tokens();
+    let speculative = speculative(request("hi", 8));
     let refused = model.generate(speculative.clone(), None);
     assert!(
         matches!(refused, Err(InferenceApiError::Unsupported { .. })),
