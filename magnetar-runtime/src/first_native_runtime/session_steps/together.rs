@@ -427,6 +427,7 @@ impl ProductionLoadedModel {
         );
         if warms && output.is_ok() {
             replay.shared_pass_warmed(key);
+            self.execution_engine.bound_shared_passes(&self.runtime);
         }
         // This pass failed, or its capture did, or its group may have taken
         // the place of an older one.
