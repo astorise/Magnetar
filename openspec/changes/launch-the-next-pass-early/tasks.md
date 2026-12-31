@@ -8,9 +8,9 @@
 
 ## 2. Provider
 
-- [ ] 2.1 Say it in the CUDA Provider. Test on a GPU: a selection right after a replay gives the token of that replay.
+- [x] 2.1 Say it in the CUDA Provider. Test on a GPU: a selection right after a replay gives the token of that replay.
 - [ ] 2.2 Pin it.
 
 ## 3. Measurement
 
-- [ ] 3.1 Measure a service on a GPU with 1 to 8 clients, passes begun early and in their turn: throughput, and the same greedy answers.
+- [x] 3.1 Measure a service on a GPU with 1 to 8 clients, passes begun early and in their turn: throughput, and the same greedy answers.

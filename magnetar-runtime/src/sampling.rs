@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    sync::Arc,
 };
 
 mod device;
@@ -49,6 +50,67 @@ impl fmt::Display for SamplingRequestId {
     }
 }
 
+/// The candidates that a step may choose from: one bit for each of them, in
+/// their order. A clone shares the bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedTokens {
+    words: Arc<[u64]>,
+    len: usize,
+}
+
+impl AllowedTokens {
+    /// The `len` first bits of `words`, from the lowest bit of the first word
+    /// on. `None` when `words` does not have the length of `len` bits, or has
+    /// a bit past them.
+    pub fn from_words(words: impl Into<Arc<[u64]>>, len: usize) -> Option<Self> {
+        let words = words.into();
+        let past = match len % 64 {
+            0 => 0,
+            used => u64::MAX << used,
+        };
+        let fits =
+            words.len() == len.div_ceil(64) && words.last().is_none_or(|last| last & past == 0);
+        fits.then_some(Self { words, len })
+    }
+
+    /// How many candidates it says something of.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it says something of no candidate.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bits, from the lowest of the first word on.
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Whether the candidate at `index` is allowed.
+    pub fn contains(&self, index: usize) -> bool {
+        (self.words.get(index / 64)).is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+}
+
+impl FromIterator<bool> for AllowedTokens {
+    fn from_iter<I: IntoIterator<Item = bool>>(allowed: I) -> Self {
+        let (mut words, mut len) = (Vec::new(), 0);
+        for allowed in allowed {
+            if len % 64 == 0 {
+                words.push(0);
+            }
+            words[len / 64] |= u64::from(allowed) << (len % 64);
+            len += 1;
+        }
+        Self {
+            words: words.into(),
+            len,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingRequest {
     pub request_id: SamplingRequestId,
@@ -62,7 +124,7 @@ pub struct SamplingRequest {
     pub rng_seed: Option<u64>,
     pub rng_state: Option<SamplingRngState>,
     pub deterministic: bool,
-    pub allowed_token_mask: Option<Vec<bool>>,
+    pub allowed_token_mask: Option<AllowedTokens>,
     pub banned_token_ids: Vec<TokenId>,
     pub stop: SamplingStopMetadata,
     pub policy: SamplingPolicy,
@@ -812,7 +874,7 @@ fn apply_token_constraints(
         .map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
     if let Some(mask) = &request.allowed_token_mask {
         for (index, candidate) in candidates.iter_mut().enumerate() {
-            if !mask[index] {
+            if !mask.contains(index) {
                 candidate.eligible = false;
             }
         }
@@ -906,30 +968,36 @@ pub(crate) fn excluded_candidate_positions(
 /// Whether `request` is a plain greedy selection: the highest eligible
 /// score after the special/stop/banned exclusions, with no probability
 /// metadata, masks, allowed list, penalties or top-k/top-p. Only such a
-/// request takes the one-pass host path or a Device selection.
+/// request takes the one-pass host path.
 fn is_plain_greedy(request: &SamplingRequest) -> bool {
+    takes_best_column(request)
+        && request.allowed_token_mask.is_none()
+        && request.parameters.allowed_token_ids.is_none()
+}
+
+/// Whether `request` takes the highest score of its eligible columns, whatever
+/// makes them eligible, and reports no probability.
+fn takes_best_column(request: &SamplingRequest) -> bool {
     let parameters = &request.parameters;
     is_greedy(parameters)
         && !request.policy.allow_probability_metadata
-        && request.allowed_token_mask.is_none()
-        && parameters.allowed_token_ids.is_none()
         && !penalties_enabled(parameters)
         && parameters.top_k.is_none()
         && parameters.top_p.is_none()
         && request.processors.is_empty()
 }
 
-/// What a Provider needs to select a plain greedy request's token on the
-/// Device (`ProviderExecutionApi::select_greedy_column`) for logits of
-/// `columns` values: the excluded columns and the temperature. `None` when
-/// the request is not plain greedy or is invalid; the host path then runs
-/// and reports why.
+/// What a Provider needs to select a greedy request's token on the Device
+/// (`ProviderExecutionApi::select_greedy_column`) for logits of `columns`
+/// values, beside the columns it allows: the excluded columns and the
+/// temperature. `None` when the best column does not settle the request or it
+/// is invalid; the host path then runs and reports why.
 fn device_greedy_plan(
     request: &SamplingRequest,
     columns: usize,
 ) -> Option<(Vec<std::ops::Range<u64>>, f32)> {
     if !request.policy.allow_provider_assisted
-        || !is_plain_greedy(request)
+        || !takes_best_column(request)
         || validate_temperature(request).is_err()
         || request.tokenizer.is_none()
     {

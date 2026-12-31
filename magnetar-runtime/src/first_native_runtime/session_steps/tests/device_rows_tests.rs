@@ -125,22 +125,58 @@ fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
 #[test]
 fn a_session_that_needs_its_logits_keeps_the_pass_on_the_host() {
     // A draw over the whole vocabulary, which no cut bounds.
-    let unbounded = seeded("hi", 12, 5);
-    let mut constrained = request("hi", 12);
-    constrained.parameters.output_constraint = Some(OutputConstraint::regex("[a-c]{40}"));
-    for needy in [unbounded, constrained] {
-        for requests in [
-            [request("abcdefgh", 12), needy.clone()],
-            [needy.clone(), request("abcdefgh", 12)],
-        ] {
-            let (mut model, executor) = device_selecting(u64::MAX);
-            let stats = served_at_once(&mut model, &requests);
-            let replayed = executor.state.lock().unwrap().replayed;
-            assert!(replayed >= 4, "{replayed} passes replayed");
-            assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), replayed);
-            assert_eq!(stats.selection_attempts, 0, "{stats:?}");
-            assert_eq!(stats.full_row_readbacks, stats.decode_steps);
-        }
+    let needy = seeded("hi", 12, 5);
+    for requests in [
+        [request("abcdefgh", 12), needy.clone()],
+        [needy.clone(), request("abcdefgh", 12)],
+    ] {
+        let (mut model, executor) = device_selecting(u64::MAX);
+        let stats = served_at_once(&mut model, &requests);
+        let replayed = executor.state.lock().unwrap().replayed;
+        assert!(replayed >= 4, "{replayed} passes replayed");
+        assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), replayed);
+        assert_eq!(stats.selection_attempts, 0, "{stats:?}");
+        assert_eq!(stats.full_row_readbacks, stats.decode_steps);
+    }
+}
+
+/// A session whose output is constrained selects on the Device among the
+/// tokens that its constraint allows, whatever its rules, and lets the others
+/// of its pass do so too.
+#[test]
+fn a_constrained_session_selects_on_the_device() {
+    let constrained = |mut request: ProductionGenerationRequest, pattern: &str| {
+        request.parameters.output_constraint = Some(OutputConstraint::regex(pattern));
+        request
+    };
+    let (mut model, executor) = device_selecting(u64::MAX);
+    let requests = [
+        constrained(request("hi", 12), "[a-c]{40}"),
+        request("abcdefgh", 12),
+        constrained(drawn("hey you", 9), "([a-m]|[n-z ])*"),
+        // No cut bounds this draw, but the constraint does.
+        constrained(seeded("hey", 12, 5), "[a-z]{3}[0-9]{30}"),
+    ];
+    let stats = served_at_once(&mut model, &requests);
+    let replayed = executor.state.lock().unwrap().replayed;
+    assert!(replayed >= 4, "{replayed} passes replayed");
+    assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), 0);
+    assert_every_row_is_accounted_for(&stats);
+    assert_eq!(
+        stats.selection_attempts,
+        stats.decode_steps - stats.full_row_readbacks
+    );
+
+    // So does the generation loop.
+    let mut reference = loaded_model();
+    for request in &requests {
+        model.reset_device_selection_stats();
+        let answer = alone(&mut model, request.clone()).comparable();
+        let expected = alone(&mut reference, request.clone()).comparable();
+        assert_eq!(answer, expected, "{:?}", request.prompt);
+        let stats = model.device_selection_stats();
+        assert_every_row_is_accounted_for(&stats);
+        assert!(stats.full_row_readbacks <= 3, "{stats:?}");
     }
 }
 

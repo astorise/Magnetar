@@ -4,7 +4,7 @@ Implemented and verified: a precompiled, budgeted, opt-in output constraint (`Ge
 
 Support limits (structured refusals are stated where they exist; untested or out-of-scope paths are not claimed as supported):
 
-- GPU/Device masking: masking is host-side on the Reference CPU only; a constrained step never uses Device-side greedy selection. The separate `device_sampling` plan composition is reachable but untested and outside the verified profile (L7); it is not claimed as qualified GPU masking;
+- GPU/Device masking: masking is host-side on the Reference CPU only; a constrained step never uses Device-side greedy selection. (2026-12-31: `mask-rows-on-the-device` changes this: a constrained step tells the Device which tokens it allows. The rest of this change is as of 2026-12-22.) The separate `device_sampling` plan composition is reachable but untested and outside the verified profile (L7); it is not claimed as qualified GPU masking;
 - prefix reuse, speculation and step-session selection (`session_steps`, serving): the constraint state cannot be rolled back, so the request is refused at validation (`GenerationParameters::validate`), at step selection (`loop_selected_token`) and at the production step branches;
 - WIT, Tachyon, session-bound identities and checkpoint/quality/performance qualification (tasks 1.2, 3.x) are out of this change.
 

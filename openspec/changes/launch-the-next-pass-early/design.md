@@ -42,7 +42,18 @@ A session alone used the recording of a lone decode step, which is made for its 
 
 ## Measurement
 
-MEASURE
+[Run 52911972176](https://github.com/astorise/Magnetar/actions/runs/52911972176), one RTX 3060, `Qwen2.5-0.5B-Instruct` in f32, one binary of the server with `MAGNETAR_LAUNCH_AHEAD` at 0 and at 1, each client asking one question after the other for 25 s. Each ran twice, in the order 0, 1, 1, 0. Tokens per second:
+
+| Clients | In their turn | Begun early | Change |
+|---|---|---|---|
+| 1 | 211.1, 211.2 | 226.8, 226.7 | +7.4 % |
+| 2 | 335.0, 334.6 | 372.8, 372.1 | +11.2 % |
+| 4 | 543.2, 541.9 | 595.7, 595.2 | +9.8 % |
+| 8 | 602.9, 603.9 | 653.1, 655.9 | +8.5 % |
+
+With one client, 5,680 of the 5,761 passes were begun early. With 8, 1,865 of 2,299: a prompt, an end or a pass that is not recorded comes before the others.
+
+The 24 greedy answers are the same in both, both times. The CUDA Provider's tests of its by-row operators passed on the same GPU, with a selection right after each replay.
 
 ## Risks
 

@@ -45,25 +45,30 @@ impl StepSelector {
     }
 
     /// The request, without logits, that a Provider may select the next token
-    /// or its candidates with on the Device. `None` when the step has to be
-    /// selected from its logits: under a constraint, which masks them, or a
-    /// sampling plan.
+    /// or its candidates with on the Device, with the tokens that the output
+    /// constraint allows. `None` when the step has to be selected from its
+    /// logits: under a sampling plan, or when the constraint allows no token,
+    /// which selecting reports.
     pub(crate) fn for_device(
-        &self,
+        &mut self,
         request: &GenerationRequest,
         generated: &[TokenId],
     ) -> Option<SamplingRequest> {
-        if self.constraint.is_some() || self.plan.is_some() {
+        if self.plan.is_some() {
             return None;
         }
-        crate::generation::sampling_request_for(
+        let mut sampling = crate::generation::sampling_request_for(
             request,
             generated,
             Vec::new(),
             self.policy.clone(),
             None,
         )
-        .ok()
+        .ok()?;
+        if let Some(constraint) = &mut self.constraint {
+            sampling.allowed_token_mask = Some(constraint.allowed_tokens().ok()?);
+        }
+        Some(sampling)
     }
 
     /// Selects the token of `step`, which ran after `generated`. `for_device`
@@ -106,13 +111,15 @@ impl StepSelector {
         device_selection: Option<&crate::sampling::DeviceSelection>,
         for_device: Option<SamplingRequest>,
     ) -> Result<SelectedToken, InferenceApiError> {
-        if let Some(constraint) = &mut self.constraint {
+        let settled = (device_selection.zip(for_device)).filter(|_| self.plan.is_none());
+        // What the Device settled already follows the constraint.
+        if let (Some(constraint), None) = (&mut self.constraint, &settled) {
             constraint.mask_logits(logits)?;
         }
         let rng_state = self.rng_state.take();
         let mut decided_by = None;
-        let (updated_rng_state, selected) = match (&self.plan, device_selection, for_device) {
-            (Some(plan), _, _) => {
+        let (updated_rng_state, selected) = match (&self.plan, settled) {
+            (Some(plan), _) => {
                 let planned = crate::generation::decode_step_from_plan(
                     request,
                     plan,
@@ -124,14 +131,14 @@ impl StepSelector {
                 decided_by = Some(planned.plan);
                 (planned.updated_rng_state, planned.step)
             }
-            (None, Some(selection), Some(mut sampling)) => {
+            (None, Some((selection, mut sampling))) => {
                 sampling.rng_state = rng_state;
                 let (sampling, step) = crate::generation::decode_step_from_device_selection(
                     request, generated, &sampling, selection,
                 )?;
                 (sampling.updated_rng_state, step)
             }
-            (None, _, _) => {
+            (None, None) => {
                 let (sampling, step) = decode_step_from_sampling_with_rng(
                     request,
                     generated,

@@ -1024,7 +1024,8 @@ pub trait ProviderExecutionApi: Send + Sync {
     /// answers. The first row they answer `None` for ends the list, which may
     /// therefore be shorter than `rows`.
     ///
-    /// The default asks for them one after the other. A Provider whose Device
+    /// The default asks for them one after the other, and answers `None` for a
+    /// row whose request names the columns it allows. A Provider whose Device
     /// is far from the host can find them all in one go.
     fn select_rows(
         &self,
@@ -1036,27 +1037,40 @@ pub trait ProviderExecutionApi: Send + Sync {
                 RowSelectionRequest::Greedy {
                     excluded,
                     temperature,
+                    allowed: None,
                 } => self
                     .select_greedy_column(logits, row, excluded, temperature)
                     .map(RowSelection::Column),
-                RowSelectionRequest::Candidates(request) => self
+                RowSelectionRequest::Candidates {
+                    request,
+                    allowed: None,
+                } => self
                     .select_sampling_candidates(logits, row, request)
                     .map(RowSelection::Candidates),
+                _ => None,
             })
             .collect()
     }
 }
 
 /// What [`ProviderExecutionApi::select_rows`] is asked for in one row.
+///
+/// `allowed` holds one bit for each column of the row, from the lowest bit of
+/// the first word on, and no other bit. A column whose bit is 0 is not
+/// eligible, whatever else the request says of it. `None` allows them all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RowSelectionRequest<'a> {
     /// The column of [`ProviderExecutionApi::select_greedy_column`].
     Greedy {
         excluded: &'a [std::ops::Range<u64>],
         temperature: f32,
+        allowed: Option<&'a [u64]>,
     },
     /// Those of [`ProviderExecutionApi::select_sampling_candidates`].
-    Candidates(&'a SamplingCandidateRequest),
+    Candidates {
+        request: &'a SamplingCandidateRequest,
+        allowed: Option<&'a [u64]>,
+    },
 }
 
 /// The answer to a [`RowSelectionRequest`].
