@@ -146,13 +146,15 @@ fn a_replay_refuses_stores_its_launches_do_not_fit() {
     refused(&at(&[0.5, 0.0]), &[], "not a row position");
     refused(&[], &[], "once");
     refused(&[start.clone(), start.clone()].concat(), &[], "once");
-    // A row has the room of its smallest store.
-    let short = |store: &TensorResourceId| {
-        let room = held(store)?;
-        Some(vec![room[0] - u64::from(store == &id("va1")), room[1]])
-    };
-    assert!(captured.replay_on(&at(&[6.0, 0.0]), &[], short).is_ok());
-    assert!(captured.replay_on(&at(&[7.0, 0.0]), &[], short).is_err());
+    // A row has the room of its smallest store, whichever it is.
+    for smallest in ["ka0", "va1"] {
+        let short = |store: &TensorResourceId| {
+            let room = held(store)?;
+            Some(vec![room[0] - u64::from(store == &id(smallest)), room[1]])
+        };
+        assert!(captured.replay_on(&at(&[6.0, 0.0]), &[], short).is_ok());
+        assert!(captured.replay_on(&at(&[7.0, 0.0]), &[], short).is_err());
+    }
     let narrow = |store: &TensorResourceId| held(store).map(|room| vec![room[0], 8]);
     assert!(captured.replay_on(&start, &[], narrow).is_err());
 }
