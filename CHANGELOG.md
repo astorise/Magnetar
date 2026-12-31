@@ -16,6 +16,19 @@
   `GenerationResult` has public fields and no `#[non_exhaustive]`, so code that
   builds one field by field no longer compiles. Migration: build it with
   `GenerationResult::new` and `with_session`, or set `session` in the literal.
+- `ProductionLoadedModel::sessions_per_decode_pass` gives the number of
+  sessions that one decode pass serves on a loaded model, or the reason why
+  each of them decodes alone.
+- `ProviderExecutionApi::replays_on_other_stores` and `replay_step_on` let a
+  Provider replay a captured pass of several sessions over the KV stores of
+  others. Both have a default, so no implementation breaks: without them, such
+  a pass runs node by node.
+- `operator_semantics::CapturedRowStores` is for the Providers that implement
+  them: `capture` gathers the stores of a pass as it is captured, `row_of` says
+  which row a store is of, and `replay_on` checks where a replay puts them. Its
+  two halves can be called apart: `place` for the stores, whose answer
+  `PlacedRowStores` a Provider may keep, and `positions` for the rows'
+  positions.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
@@ -27,6 +40,23 @@
   policy modules with executable validation coverage.
 
 ### Changed
+
+- `ProductionServing::submit` accepts requests that speculate, which it refused.
+  A served session verifies drafts while it is the only one that decodes, or
+  where the sessions of the model cannot share a pass. Its answer is the one it
+  gives without speculation. A recurrent model, which `generate` refuses to
+  speculate with, answers without drafts and says so.
+- A pass that verifies drafts is captured and replayed on Providers that
+  capture steps, as a decode step is. It runs as the next of 1, 2, 4 and 7
+  drafts.
+- A request that speculates or shares a prefix selects the tokens of its
+  ordinary steps on the Device, as the generation loop does.
+
+- A request that speculates with the default source drafts only when its last 3
+  tokens occurred earlier (`MIN_NGRAM_MATCH`), and no longer after a single
+  repeated token: it makes fewer drafts, and the tokens are the same. So does
+  any `NgramDraftSource` with a `max_ngram` of 3 or more. With 1 or 2, it still
+  drafts at that length.
 
 - Breaking: requests that sample can speculate, so the speculation API no
   longer speaks of greedy selection. `VerifyTarget::prefill_greedy` and

@@ -125,4 +125,6 @@ mod tests_smollm2_logits;
 #[cfg(test)]
 mod tests_smollm3_logits;
 #[cfg(test)]
+mod tests_tensor_core_quality;
+#[cfg(test)]
 mod tests_turboquant_kv_gains;
