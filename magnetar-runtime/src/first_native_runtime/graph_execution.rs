@@ -3244,6 +3244,45 @@ pub(super) fn execute_first_native_graph_nodes(
 /// `MAGNETAR_STEP_CAPTURE_TRACE=1`: either silently falls back to running
 /// the step per node, so a Provider's capture support is otherwise only
 /// visible in step times.
+/// Measurement branch: how the pass in progress ran. 0 per node, 1 replayed, 2 captured.
+pub(super) static PASS_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+thread_local! {
+    static SPANS: std::cell::RefCell<Vec<u128>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Measurement branch: runs `work` and prints how long it took, what it holds of
+/// other spans left out.
+pub fn span<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    SPANS.with_borrow_mut(|spans| spans.push(0));
+    let started = std::time::Instant::now();
+    let done = work();
+    let took = started.elapsed().as_nanos();
+    let inside = SPANS.with_borrow_mut(|spans| {
+        let inside = spans.pop().unwrap_or(0);
+        if let Some(outer) = spans.last_mut() {
+            *outer += took;
+        }
+        inside
+    });
+    eprintln!("[span] {name} {}", took.saturating_sub(inside) / 1000);
+    done
+}
+
+/// Measurement branch: runs `pass` and prints how it ran and for how long.
+pub(super) fn timed_pass<T>(kind: &str, rows: usize, pass: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    PASS_STAGE.store(0, Relaxed);
+    let started = std::time::Instant::now();
+    let done = span("pass", pass);
+    let stage = ["node", "replay", "capture"][PASS_STAGE.load(Relaxed) as usize];
+    eprintln!(
+        "[pass] {kind} {rows} {stage} {}",
+        started.elapsed().as_micros()
+    );
+    done
+}
+
 pub(super) fn trace_step_capture(what: &str, reason: impl std::fmt::Display) {
     if std::env::var("MAGNETAR_STEP_CAPTURE_TRACE").as_deref() == Ok("1") {
         eprintln!("[step capture] {what}: {reason}");
@@ -3340,10 +3379,13 @@ pub(super) fn replay_recorded_rows(
         trace_step_capture("replay invalidated", format!("{error:?}"));
         return Ok(None);
     }
+    PASS_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
     let materialize_clock = runtime.phase_ledger().clock();
-    let selected: Vec<DeviceSelection> = (selecting.iter())
-        .map_while(|(row, plan)| plan.select(&*executor, &recorded.logits.0, *row))
-        .collect();
+    let selected: Vec<DeviceSelection> = span("ask", || {
+        (selecting.iter())
+            .map_while(|(row, plan)| plan.select(&*executor, &recorded.logits.0, *row))
+            .collect()
+    });
     let bindings = if !selecting.is_empty() && selected.len() == selecting.len() {
         BTreeMap::new()
     } else {

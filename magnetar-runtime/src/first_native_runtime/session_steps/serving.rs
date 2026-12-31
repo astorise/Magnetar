@@ -377,7 +377,18 @@ impl<'a> StepServingExecutor<'a> {
 
     pub(super) fn prefill(&mut self, chunk: &PrefillChunk) -> Option<StepOutcome> {
         let id = chunk.session;
-        let mut ran = self.run_chunk(chunk);
+        use crate::first_native_runtime::graph_execution::PASS_STAGE;
+        use std::sync::atomic::Ordering::Relaxed;
+        PASS_STAGE.store(0, Relaxed);
+        let started = std::time::Instant::now();
+        let mut ran =
+            crate::first_native_runtime::graph_execution::span("prompt", || self.run_chunk(chunk));
+        eprintln!(
+            "[pass] prompt {} {} {}",
+            chunk.len.next_power_of_two(),
+            ["node", "replay", "capture"][PASS_STAGE.load(Relaxed) as usize],
+            started.elapsed().as_micros()
+        );
         // The stores the pool keeps for later requests go first.
         if matches!(ran, Err(InferenceApiError::MemoryAdmissionFailed { .. }))
             && self.model.release_free_kv_sets()
@@ -397,7 +408,8 @@ impl<'a> StepServingExecutor<'a> {
     ) -> Result<Option<StepOutcome>, InferenceApiError> {
         let id = chunk.session;
         if let Some(origin) = self.waiting.remove(&id) {
-            match self.begin(&origin) {
+            match crate::first_native_runtime::graph_execution::span("open", || self.begin(&origin))
+            {
                 Ok((step, selector, drafts)) => {
                     self.active.insert(
                         id,
@@ -524,7 +536,9 @@ impl<'a> StepServingExecutor<'a> {
                         selector: Some(&mut session.selector),
                     })
                     .collect();
-                match self.model.step_decode_together(rows, ahead) {
+                match crate::first_native_runtime::graph_execution::span("together", || {
+                    self.model.step_decode_together(rows, ahead)
+                }) {
                     Ok(shared) => {
                         let millis = started_at.elapsed().as_millis() as u64;
                         self.shared_passes += 1;
@@ -582,7 +596,9 @@ impl<'a> StepServingExecutor<'a> {
             return self.deliver(id, selected, true);
         }
         let started_at = std::time::Instant::now();
-        let selected = session.run_step(self.model, may_draft);
+        let selected = crate::first_native_runtime::graph_execution::span("alone", || {
+            session.run_step(self.model, may_draft)
+        });
         let millis = started_at.elapsed().as_millis() as u64;
         session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
         match selected {
@@ -624,7 +640,11 @@ impl<'a> StepServingExecutor<'a> {
                 StepOutcome::StopAfter(token)
             };
         }
-        if !committed && let Err(error) = self.model.step_commit(&mut session.step, token) {
+        if !committed
+            && let Err(error) = crate::first_native_runtime::graph_execution::span("commit", || {
+                self.model.step_commit(&mut session.step, token)
+            })
+        {
             session.generated.pop();
             return self.step_refused(id, error);
         }
@@ -671,10 +691,10 @@ impl<'a> StepServingExecutor<'a> {
         self.waiting.remove(&id);
         self.budgets.remove(&id);
         let ended = match self.active.remove(&id) {
-            Some(mut session) => {
+            Some(mut session) => crate::first_native_runtime::graph_execution::span("end", || {
                 self.release(&mut session.step);
                 finish.map(|reason| self.result_of(session, reason))
-            }
+            }),
             None => finish.and(Err(InferenceApiError::GenerationCancelled)),
         };
         self.ended.insert(id, ended);

@@ -25,6 +25,7 @@ impl E2eRuntimeModelExecutionEngine {
         {
             return Ok(graphs);
         }
+        eprintln!("[span] rebuilt-in-a-step 0");
         let graphs = match &self.component_digest {
             Some(digest) => build_first_native_graphs_from_named_component_for_artifact(
                 digest,

@@ -1127,7 +1127,8 @@ impl ComponentGraphCache {
         graph_length: u64,
         gather_logits_row: bool,
     ) -> CachedGraphs {
-        let mut graphs = self.optimize(runtime, graphs);
+        let mut graphs =
+            crate::first_native_runtime::span("graph-fuse", || self.optimize(runtime, graphs));
         let gathered = (gather_logits_row && !self.tensor_parallel())
             .then(|| {
                 crate::first_native_runtime::prefill_buckets::insert_logits_row_gather(
@@ -1140,7 +1141,8 @@ impl ComponentGraphCache {
             graphs.prefill = prefill;
             graphs.prefill_node_count += 1;
         }
-        let mut cached = CachedGraphs::new(graphs);
+        let mut cached =
+            crate::first_native_runtime::span("graph-digest", || CachedGraphs::new(graphs));
         cached.logits_row = logits_row;
         cached.serves_longer_prompts = !self.tensor_parallel()
             && !self.history_prefill_enabled()

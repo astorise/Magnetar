@@ -121,6 +121,21 @@ impl ProductionLoadedModel {
         pass: RecordedPass<'_>,
         events: &mut Vec<PerNodeCausalEvent>,
     ) -> Result<RanPass, InferenceApiError> {
+        let kind = match &pass.stores {
+            PassStores::Rows(_) => "shared",
+            PassStores::Session(..) => "guesses",
+        };
+        let rows = pass.inputs[0].1.data.len();
+        crate::first_native_runtime::graph_execution::timed_pass(kind, rows, || {
+            self.run_recorded_pass_inner(pass, events)
+        })
+    }
+
+    fn run_recorded_pass_inner(
+        &mut self,
+        pass: RecordedPass<'_>,
+        events: &mut Vec<PerNodeCausalEvent>,
+    ) -> Result<RanPass, InferenceApiError> {
         // A replay reads nothing that would tell: it is asked at every step.
         require_ready_first_native_instance(&self.runtime, &self.instance)?;
         let stage = match &pass.key {
@@ -153,6 +168,9 @@ impl ProductionLoadedModel {
             }
             _ => false,
         };
+        if begun {
+            eprintln!("[span] begun-before-its-turn 0");
+        }
         let replay = self.step_replay.clone();
         let recording = key
             .filter(|_| stage != RecordingStage::Declined)
