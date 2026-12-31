@@ -408,29 +408,35 @@ fn a_model_that_verifies_no_drafts_answers_without_them() {
 
 /// A recurrent model verifies no drafts either. The loop refuses the request
 /// for it; a served session, which learns it once its prompt ran, gives the
-/// whole answer and says so.
+/// whole answer and says so. Its prompt runs in one pass, also when it is
+/// longer than a chunk.
 #[test]
 fn a_recurrent_model_answers_without_drafts() {
     let mut model = loaded_model_over(hybrid_canonical_fixture(2));
-    let plain = alone(&mut model, request("hi", 8)).tokens();
-    let speculative = speculative(request("hi", 8));
-    let refused = model.generate(speculative.clone(), None);
-    assert!(
-        matches!(refused, Err(InferenceApiError::Unsupported { .. })),
-        "{refused:?}"
-    );
-    let (answers, _) = serve(&mut model, &[speculative]);
-    let output = &answers[0].output;
-    assert_eq!(output.generated_token_ids, plain);
-    assert_eq!(output.usage.speculation, None);
-    let [diagnostic] = &output.diagnostics[..] else {
-        panic!("{:?}", output.diagnostics);
-    };
-    assert!(
-        diagnostic.message.contains("recurrent"),
-        "{}",
-        diagnostic.message
-    );
+    for (prompt, longer) in [("hi", false), ("abcdef", true)] {
+        let plain = alone(&mut model, request(prompt, 8));
+        let prompt_tokens = plain.result().output.usage.prompt_tokens as usize;
+        assert_eq!(prompt_tokens > policy().max_prefill_chunk_tokens, longer);
+        let plain = plain.tokens();
+        let speculative = speculative(request(prompt, 8));
+        let refused = model.generate(speculative.clone(), None);
+        assert!(
+            matches!(refused, Err(InferenceApiError::Unsupported { .. })),
+            "{refused:?}"
+        );
+        let (answers, _) = serve(&mut model, &[speculative]);
+        let output = &answers[0].output;
+        assert_eq!(output.generated_token_ids, plain);
+        assert_eq!(output.usage.speculation, None);
+        let [diagnostic] = &output.diagnostics[..] else {
+            panic!("{:?}", output.diagnostics);
+        };
+        assert!(
+            diagnostic.message.contains("recurrent"),
+            "{}",
+            diagnostic.message
+        );
+    }
 }
 
 /// A Provider with the Kernels of a shared pass does not make a model share
