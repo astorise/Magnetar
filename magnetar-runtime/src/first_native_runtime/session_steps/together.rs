@@ -2,13 +2,16 @@
 //! (`decode-sessions-in-one-pass`): each session is a row of the pass, at its
 //! own position over its own KV stores.
 
+use super::recorded_pass::{PassStores, RecordedPass};
 use super::*;
 use crate::AdapterSetId;
 use crate::first_native_runtime::dispatch::AttentionGeometry;
-use crate::first_native_runtime::engine::step_evidence;
+use crate::first_native_runtime::engine::{
+    ROW_POSITIONS_INPUT, SharedPassKey, StoreHolder, TOKENS_INPUT, step_evidence,
+};
 use crate::first_native_runtime::graph_execution::KvRole;
 use crate::first_native_runtime::shared_decode::{
-    ROW_POSITIONS_INPUT, provider_runs_shared_graph, share_decode_graph, store_edge,
+    provider_runs_shared_graph, share_decode_graph, store_edge,
 };
 use crate::operator::ATTENTION_BY_ROW_MAX_ROWS;
 
@@ -33,39 +36,97 @@ impl FirstNativeStepSession {
     /// Whether one pass may run the next step of both sessions: they await a
     /// decode, under the same pinned Kernels and the same adapters.
     pub(super) fn decodes_beside(&self, other: &Self) -> bool {
-        fn adapters(session: &FirstNativeStepSession) -> Option<&AdapterSetId> {
-            AdapterSetId::effective(session.request.parameters.adapter_set.as_ref())
-        }
         self.phase == FirstNativeStepPhase::Committed
             && other.phase == FirstNativeStepPhase::Committed
             && self.plans.decode.pin_set.id() == other.plans.decode.pin_set.id()
-            && adapters(self) == adapters(other)
+            && self.adapters() == other.adapters()
+    }
+
+    pub(super) fn adapters(&self) -> Option<&AdapterSetId> {
+        AdapterSetId::effective(self.request.parameters.adapter_set.as_ref())
     }
 }
 
+/// One row of a shared pass.
+pub(super) struct PassRow<'a> {
+    pub(super) session: &'a mut FirstNativeStepSession,
+    /// What the session's token may be selected with where the logits are
+    /// ([`StepSelector::for_device`]). `None` when it needs its logits.
+    pub(super) selecting: Option<&'a SamplingRequest>,
+}
+
 impl ProductionLoadedModel {
-    /// The most sessions one pass serves on this model, or `None` when it
-    /// decodes them one after the other. The first pass may still find that
-    /// the model's graph cannot be shared.
-    pub(super) fn sessions_per_pass(&self) -> Option<usize> {
-        let advertised = |operator| {
-            provider_advertises_operator(&self.runtime, &self.provider_binding, operator)
-        };
-        (self.graph_cache.supports_extend_graph()
-            && !self.graph_cache.tensor_parallel()
-            && self.graph_cache.layer_placement().is_none()
-            && advertised("rope-by-row")
-            && advertised("attention-by-row"))
-        .then_some(ATTENTION_BY_ROW_MAX_ROWS)
+    /// The most sessions that one decode pass serves on this model, or why
+    /// each session decodes in a pass of its own. It is what an operator who
+    /// serves several clients is told: sharing passes changes how many tokens
+    /// come out per second, never which ones. The precision of its KV history
+    /// is known once a prompt has run. Runs nothing on the Device.
+    pub fn sessions_per_decode_pass(&self) -> Result<usize, String> {
+        let most = self.sessions_per_pass()?;
+        let precisions = self.kv_pool.precision_resolution();
+        if precisions.is_some_and(|kv| kv_quantization_mode(kv.resolved).is_some()) {
+            return Err("its KV history is not kept in f32".into());
+        }
+        // What a graph is refused for does not depend on its rows.
+        self.shared_graph(0, 2)
+            .map_err(|refusal| match refusal {
+                NotShared::Unsupported(reason) => reason,
+                NotShared::Failed(error) => error.to_string(),
+            })
+            .map(|_| most)
+    }
+
+    /// [`Self::sessions_per_decode_pass`] without a look at the model's graph,
+    /// which the first pass has.
+    pub(super) fn sessions_per_pass(&self) -> Result<usize, String> {
+        if self.graph_cache.tensor_parallel() || self.graph_cache.layer_placement().is_some() {
+            return Err("it is split over several Devices".into());
+        }
+        if !self.graph_cache.supports_extend_graph() {
+            return Err("its Component exports no graph over several tokens".into());
+        }
+        for operator in ["rope-by-row", "attention-by-row"] {
+            if !provider_advertises_operator(&self.runtime, &self.provider_binding, operator) {
+                return Err(format!("its Provider has no Kernel for `{operator}`"));
+            }
+        }
+        Ok(ATTENTION_BY_ROW_MAX_ROWS)
+    }
+
+    /// The graph of a pass over `rows` sessions. It is the same at every
+    /// position (`verify_graphs`): `start` only says where to build it.
+    fn shared_graph(&self, start: u64, rows: u64) -> Result<Arc<CachedExtendGraph>, NotShared> {
+        let extend = self.verify_graphs_with(start, rows, |position, rows| {
+            self.component_extend_graph(position, rows)
+        })?;
+        let geometry = AttentionGeometry::from(&self.fixture.config.architecture);
+        extend
+            .shared(|graph| {
+                let shared = share_decode_graph(graph, rows, geometry)?;
+                if provider_runs_shared_graph(&self.runtime, &self.provider_binding, &shared) {
+                    Ok(shared)
+                } else {
+                    Err("the Provider's Kernels do not honour every attribute".into())
+                }
+            })
+            .map_err(NotShared::Unsupported)
     }
 
     /// Runs the next decode step of `sessions` in one pass. Each session's
     /// step then awaits its token, as after [`Self::step_decode`], with the
-    /// logits of its own row. Their KV history must be kept in place.
+    /// logits of its own row, or with the Device's selection from them. Their
+    /// KV history must be kept in place.
     pub(super) fn step_decode_together(
         &mut self,
-        sessions: &mut [&mut FirstNativeStepSession],
+        mut pass: Vec<PassRow<'_>>,
     ) -> Result<(), NotShared> {
+        // A recording serves stores no larger than its own, row by row: the
+        // largest first lets it serve the most groups, in whatever order they
+        // come.
+        pass.sort_by_cached_key(|row| self.store_order(row.session));
+        let (mut sessions, selecting): (Vec<_>, Vec<_>) = (pass.into_iter())
+            .map(|row| (row.session, row.selecting))
+            .unzip();
         let unsupported = |reason: &str| NotShared::Unsupported(reason.into());
         // What stops one session is its own step's to report.
         let refused = |error: InferenceApiError| NotShared::Unsupported(error.to_string());
@@ -73,11 +134,11 @@ impl ProductionLoadedModel {
         let Some((first, others)) = sessions.split_first() else {
             return Err(unsupported("no session"));
         };
-        if self
-            .sessions_per_pass()
-            .is_none_or(|most| rows < 2 || rows > most)
-        {
-            return Err(unsupported("the model decodes one session per pass"));
+        let most = self.sessions_per_pass().map_err(NotShared::Unsupported)?;
+        if !(2..=most).contains(&rows) {
+            return Err(NotShared::Unsupported(format!(
+                "a pass takes 2 to {most} sessions, not {rows}"
+            )));
         }
         if !others.iter().all(|other| first.decodes_beside(other)) {
             return Err(unsupported(
@@ -125,24 +186,8 @@ impl ProductionLoadedModel {
             self.check_extend_position_limit(session.committed_rows(), 1)
                 .map_err(refused)?;
         }
-        // The graph is the same at every position (`verify_graphs`).
-        let start = sessions[0].committed_rows();
-        let extend = self.verify_graphs_with(start, rows as u64, |position, rows| {
-            self.component_extend_graph(position, rows)
-        })?;
-        let geometry = AttentionGeometry::from(&self.fixture.config.architecture);
-        let graphs = extend
-            .shared(|graph| {
-                let shared = share_decode_graph(graph, rows as u64, geometry)?;
-                if provider_runs_shared_graph(&self.runtime, &self.provider_binding, &shared) {
-                    Ok(shared)
-                } else {
-                    Err("the Provider's Kernels do not honour every attribute".into())
-                }
-            })
-            .map_err(NotShared::Unsupported)?;
+        let graphs = self.shared_graph(sessions[0].committed_rows(), rows as u64)?;
         let resident_bindings = self.row_stores(&graphs.graph, &states)?;
-        require_ready_first_native_instance(&self.runtime, &self.instance)?;
 
         // A row without its token would be padded with another session's, so
         // a session of the pass without one refuses the pass.
@@ -160,72 +205,72 @@ impl ProductionLoadedModel {
             .iter()
             .map(|session| session.committed_rows() as f32)
             .collect();
-        let inputs = BTreeMap::from([
+        let inputs = vec![
             (
-                TensorEdgeId::new("input.token_ids"),
+                TOKENS_INPUT,
                 HostTensor::new([rows as u64], pad_prompt_ids(&pending_tokens, rows))
                     .map_err(runtime_generation_failed)?,
             ),
             (
-                TensorEdgeId::new(ROW_POSITIONS_INPUT),
+                ROW_POSITIONS_INPUT,
                 HostTensor::new([rows as u64], positions).map_err(runtime_generation_failed)?,
             ),
-        ]);
-        let mut plan = graphs
-            .prepared_plan(
-                &self.runtime,
-                &self.instance,
-                rows as u64,
-                &self.provider_binding,
-                &sessions[0].plans.decode.pin_set,
-            )
-            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                reason: error.to_string(),
-            })?;
+        ];
+        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
+        // One row that needs its logits brings those of all rows to the host.
+        let selecting: Option<Vec<_>> = (selecting.into_iter())
+            .map(|sampling| {
+                let stats = self.step_replay.device_selection_stats_handle();
+                crate::sampling::device_selection_plan_counted(sampling?, vocab, stats)
+            })
+            .collect();
+        let first_rows = sessions[0].committed_rows();
+        let key = SharedPassKey {
+            graph: graphs.memo.fingerprint(&graphs.graph).clone(),
+            pin_set: sessions[0].plans.decode.pin_set.id(),
+            adapters: sessions[0].adapters().cloned(),
+            session: None,
+        };
         let mut events = Vec::new();
         self.runtime.phase_ledger_mut().begin_step(StepKind::Decode);
-        // The pass's own resources belong to the first session's cache, and
-        // go with it. The stores are the sessions': the pass only fills their
-        // next row, which counts once its token commits.
-        let ran = execute_first_native_graph_with_resident_input(
-            &mut self.runtime,
-            &self.fixture,
-            &self.instance,
-            &states[0].cache,
-            &graphs.graph,
-            &mut plan,
-            inputs,
-            resident_bindings,
-            None,
-            None,
+        // The stores are the sessions': the pass only fills their next row,
+        // which counts once its token commits.
+        let ran = self.run_recorded_pass(
+            RecordedPass {
+                key: Some(key),
+                graphs: &graphs,
+                pins: &sessions[0].plans.decode.pin_set,
+                cache: &states[0].cache,
+                inputs,
+                stores: PassStores::Rows(resident_bindings),
+                position: first_rows,
+                selecting: selecting.unwrap_or_default(),
+            },
             &mut events,
-            MaterializedEdges::Only(&["logits"]),
-            Some(&graphs.memo),
-            None,
-            None,
-            true,
-            None,
         );
         self.runtime.phase_ledger_mut().end_step();
-        let (dispatch, mut bindings, _, provider) = ran?;
-        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
-        let logits = bindings
-            .remove(&TensorEdgeId::new("logits"))
-            .filter(|logits| vocab > 0 && logits.data.len() == vocab * rows)
-            .ok_or_else(|| InferenceApiError::GenerationFailed {
-                reason: "the pass did not produce one logits row per session".into(),
-            })?;
+        let ((dispatch, mut bindings, _, provider), selected) = ran?;
+        // The Device settled the first rows. The host selects the others, from
+        // logits that come to it for all rows at once.
+        let read = if selected.len() == rows { 0 } else { rows };
+        let logits = if read == 0 {
+            Vec::new()
+        } else {
+            (bindings.remove(&TensorEdgeId::new("logits")))
+                .map(|logits| logits.data)
+                .filter(|logits| vocab > 0 && logits.len() == vocab * rows)
+                .ok_or_else(|| InferenceApiError::GenerationFailed {
+                    reason: "the pass did not produce one logits row per session".into(),
+                })?
+        };
         self.step_replay.count_device_selection(|stats| {
             stats.decode_steps += rows as u64;
-            stats.full_row_readbacks += rows as u64;
-            stats.logit_values_read += logits.data.len() as u64;
+            stats.full_row_readbacks += read as u64;
+            stats.logit_values_read += logits.len() as u64;
         });
 
-        for ((session, mut state), row) in sessions
-            .iter_mut()
-            .zip(states)
-            .zip(logits.data.chunks_exact(vocab))
-        {
+        let mut selected = selected.into_iter();
+        for (row, (session, mut state)) in sessions.iter_mut().zip(states).enumerate() {
             let held = session.committed_rows();
             for layer in state.layer_kv.values_mut() {
                 layer.rows = Some(held + 1);
@@ -248,13 +293,47 @@ impl ProductionLoadedModel {
             self.execution_engine
                 .store_pending_kv_state(&session.request, state)?;
             count_pinned_dispatches(session, &events);
-            session.pending = Some(
-                RuntimeModelExecutionStep::new(row.to_vec(), evidence)
-                    .with_kv_commit(RuntimeKvCacheCommit::DecodeAppended { cache, tokens: 1 }),
-            );
+            let device_selection = selected.next();
+            let logits = match device_selection {
+                Some(_) => Vec::new(),
+                None => logits[row * vocab..][..vocab].to_vec(),
+            };
+            let mut step = RuntimeModelExecutionStep::new(logits, evidence)
+                .with_kv_commit(RuntimeKvCacheCommit::DecodeAppended { cache, tokens: 1 });
+            step.device_selection = device_selection;
+            session.pending = Some(step);
             session.phase = FirstNativeStepPhase::DecodePending;
         }
         Ok(())
+    }
+
+    /// Whose stores the steps of `session` fill.
+    pub(super) fn store_holder(&self, session: &FirstNativeStepSession) -> StoreHolder {
+        let key = E2eRuntimeModelExecutionEngine::kv_state_key(&session.request);
+        match self.execution_engine.kv_pool.current(&key) {
+            Some(KvStoreSpec {
+                pool_set: Some(set),
+                ..
+            }) => StoreHolder::Set(set),
+            _ => StoreHolder::Request(key),
+        }
+    }
+
+    /// Orders sessions by their stores, the largest first.
+    pub(super) fn store_order(
+        &self,
+        session: &FirstNativeStepSession,
+    ) -> (std::cmp::Reverse<u64>, StoreHolder) {
+        let engine = &self.execution_engine;
+        let key = E2eRuntimeModelExecutionEngine::kv_state_key(&session.request);
+        let pooled = engine.kv_pool.current(&key).map(|stores| stores.capacity);
+        let capacity = pooled.or_else(|| {
+            let states = engine.kv_states.lock().ok()?;
+            committed_store_capacity(&self.runtime, states.get(&key)?).ok()
+        });
+        // A session without stores is the pass's to refuse.
+        let capacity = std::cmp::Reverse(capacity.unwrap_or_default());
+        (capacity, self.store_holder(session))
     }
 
     /// The store each input of `graph` names: row `i`'s are those of
