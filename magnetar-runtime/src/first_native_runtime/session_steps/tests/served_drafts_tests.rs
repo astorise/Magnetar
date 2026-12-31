@@ -405,3 +405,30 @@ fn a_model_that_verifies_no_drafts_answers_without_them() {
         assert_eq!(output.diagnostics.len(), 1);
     }
 }
+
+/// A recurrent model verifies no drafts either. The loop refuses the request
+/// for it; a served session, which learns it once its prompt ran, gives the
+/// whole answer and says so.
+#[test]
+fn a_recurrent_model_answers_without_drafts() {
+    let mut model = loaded_model_over(hybrid_canonical_fixture(2));
+    let plain = alone(&mut model, request("hi", 8)).tokens();
+    let speculative = speculative(request("hi", 8));
+    let refused = model.generate(speculative.clone(), None);
+    assert!(
+        matches!(refused, Err(InferenceApiError::Unsupported { .. })),
+        "{refused:?}"
+    );
+    let (answers, _) = serve(&mut model, &[speculative]);
+    let output = &answers[0].output;
+    assert_eq!(output.generated_token_ids, plain);
+    assert_eq!(output.usage.speculation, None);
+    let [diagnostic] = &output.diagnostics[..] else {
+        panic!("{:?}", output.diagnostics);
+    };
+    assert!(
+        diagnostic.message.contains("recurrent"),
+        "{}",
+        diagnostic.message
+    );
+}

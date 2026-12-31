@@ -24,15 +24,19 @@ The key of a recording is the graph, the pinned Kernels and the adapters. The gr
 
 Keeping several sizes for each number was simulated too. It saved nothing measurable: sizes are powers of two, so the largest is reached after a few groups.
 
-Eight recordings are held, the ones last used. Each holds its intermediates and its logits. They no longer end with the sessions, so they are given back when the Device runs short of memory, before a prompt is made to wait.
+Eight recordings are held, the ones last used, and fewer when they hold more than 1 GiB together (`MAGNETAR_PREFILL_REPLAY_BYTES`, D8 of `decode-sessions-in-one-pass`). Each holds its intermediates and its logits. They no longer end with the sessions, so they are given back when the Device runs short of memory, before a prompt is made to wait. A pass whose capture failed is remembered as one of the eight.
 
 ### D5. No recording without the new methods
 
-A Provider that replays only on the captured stores would need the old rule beside the new one. None that is pinned here has the by-row operators, and the two that will have them implement both methods. Such a Provider runs these passes node by node.
+A Provider that replays only on the captured stores would need the old rule beside the new one. Such a Provider runs these passes node by node.
+
+The Providers that `repositories.lock` pins have neither the by-row operators nor these methods: with them nothing here runs, and the sessions decode one by one. The operators are in [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66) and [astorise/Magnetar-provider-CUDA#158](https://github.com/astorise/Magnetar-provider-CUDA/pull/158). The two methods are on the branch `claude/replay-over-other-stores` of each, tasks 3.1 and 3.2.
 
 ### D6. The check is written once
 
-`CapturedRowStores` gathers, while the invocations of a pass are captured, the stores of each row and everything else they touch. It then checks a replay: each store exists, has the captured width, no more rows than captured and room at its row's position, serves one row, and is read by nothing else. Every Provider uses it, and so does the test Provider of the Runtime.
+`CapturedRowStores` gathers, while the invocations of a pass are captured, the stores of each row and everything else they touch. It then checks a replay: each store exists, has the captured width, no more rows than captured and room at its row's position, serves one row, and is read by nothing else. A Provider that implements `replay_step_on` is meant to use it, and the test Provider of the Runtime does.
+
+The Runtime cannot tell whether a Provider made this check, so it relies on its own. It gives each row the stores of that row's session and no others. Before it asks for a replay, it has seen that each store exists, has no more rows than the captured one and has room for one more, and that each session is in the pass once. What is left to the Provider is what any Kernel is trusted with: to read and write the stores it was given. Each Provider shows it with its own tests, against sessions that decode alone.
 
 It has two parts. Where the stores go stays true for as long as the Provider's tensors do not change, and the rows' positions change at every step. The groups of a service mostly replay several times in a row, so a Provider may keep the first part. The CUDA Provider does: it counts the changes of its table of buffers, and looks at the stores again only when the count moved.
 

@@ -947,7 +947,8 @@ pub trait ProviderExecutionApi: Send + Sync {
     /// Fails with [`StepReplayError::Invalidated`], running nothing, as
     /// [`Self::replay_step`] does, and when a store does not exist, has
     /// another width or more rows than the captured one, has no room at its
-    /// row's position, or serves two rows.
+    /// row's position, or serves two rows. `CapturedRowStores` makes that
+    /// check for the Provider.
     fn replay_step_on(
         &self,
         id: &StepCaptureId,

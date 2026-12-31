@@ -4,8 +4,9 @@
 //!
 //! One checkpoint, loaded twice on one GPU: with `MAGNETAR_CUDA_TENSOR_CORES=0`,
 //! the reference, which multiplies the `f32` activations themselves; then as the
-//! Provider runs it by default, which cuts each into bf16 terms. Both run the texts of the pinned corpus as
-//! [`crate::tests_kv_precision_quality`] does, cut to a few prompt lengths:
+//! Provider runs it by default, which cuts each into bf16 terms. Both run the
+//! texts of the pinned corpus as [`crate::tests_kv_precision_quality`] does, cut
+//! to a few prompt lengths:
 //! 128 greedy tokens, then the logits and the loss over the tokens that follow
 //! each text. A decode step reads one row, which both compute alike, so what
 //! differs comes from the prompt.
@@ -18,6 +19,8 @@
 //! directory `MAGNETAR_QWEN_GPTQ_REFERENCE_DIR` names, then
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml
 //! tensor_core_prompts_keep_the_quality_on_cuda -- --ignored --nocapture`.
+//! The `tensor-cores` suite of `gpu-runner-smoke.yml` does so, with
+//! `MAGNETAR_REQUIRE_CUDA=1`: without it, a machine that has no GPU skips.
 //! `MAGNETAR_TENSOR_CORE_QUALITY_CASES` changes the lengths and the number of
 //! texts, and `MAGNETAR_TENSOR_CORE_QUALITY_REPORT` names a file for the tables.
 
@@ -39,7 +42,7 @@ use std::path::PathBuf;
 const PATHS: [&str; 2] = ["CUDA cores", "Tensor Cores"];
 
 /// Lengths on both sides of 64 rows, where the activations go from three terms
-/// to two.
+/// to two. None has 16 rows or fewer: both paths run those on the CUDA cores.
 const DEFAULT_CASES: &str = "24x48,40x48,63x48,64x48,512x48";
 
 #[test]
@@ -125,11 +128,12 @@ fn measure(commit: &str, case: Case) -> (String, Vec<QualityComparison>) {
         &rows,
     );
     eprintln!("{table}");
-    // Another order of additions moves the last bits. Equal logits would mean
-    // that both runs took one path.
+    // The mean distance between the logits of the two runs. Another order of
+    // additions moves the last bits, so none at all means that the second run
+    // fell back to the Kernels of the first.
     assert!(
         rows[1].logits.mean_abs() > 0.0,
-        "{} gave the logits of {}",
+        "{} gave the very logits of {}: they did not run",
         PATHS[1],
         PATHS[0]
     );

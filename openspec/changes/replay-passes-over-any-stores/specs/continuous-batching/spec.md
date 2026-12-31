@@ -7,7 +7,7 @@
 
 ### Requirement: A Recorded Pass Serves Any Sessions It Fits
 
-Where a Provider captures steps and replays them over other stores, Runtime SHALL replay the recorded pass of several sessions for any group of as many sessions under the same pinned Kernels and the same adapters, each at its own position, when no session's store holds more rows than the captured one in its place. When a store holds more, Runtime SHALL have the pass captured again over the stores of that group. A replayed pass SHALL give each session the logits of its own step. The recordings held SHALL be bounded in number, and Runtime SHALL release those of several sessions when the Provider runs short of memory for a prompt.
+Where a Provider captures steps and replays them over other stores, Runtime SHALL replay the recorded pass of several sessions for any group of as many sessions under the same pinned Kernels and the same adapters, each at its own position, when no session's store holds more rows than the captured one in its place. When a store holds more, Runtime SHALL have the pass captured again over the stores of that group. A replayed pass SHALL give each session the logits of its own step. The recordings held SHALL be bounded in number and in memory, the last one that served aside, and Runtime SHALL release those of several sessions when the Provider runs short of memory for a prompt. A pass that fails or panics SHALL leave no capture open.
 
 #### Scenario: Other sessions decode together
 
@@ -32,6 +32,18 @@ Where a Provider captures steps and replays them over other stores, Runtime SHAL
 - **GIVEN** a recorded pass of several sessions
 - **WHEN** they all end and others decode together
 - **THEN** the pass is replayed over the stores of the new ones
+
+#### Scenario: The recordings hold more memory than they may
+
+- **GIVEN** recorded passes that hold all the memory that recordings may hold together
+- **WHEN** a pass of another kind runs for the first time
+- **THEN** the recording that has not served for longest is released, and that of the latest pass is kept
+
+#### Scenario: A captured pass panics
+
+- **GIVEN** a pass that is being captured
+- **WHEN** a Kernel submission panics
+- **THEN** the Provider's capture is discarded, and each session's next step gives the logits its own step gives
 
 #### Scenario: A Provider keeps to the captured stores
 
