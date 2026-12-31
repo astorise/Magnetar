@@ -217,8 +217,6 @@ fn sessions_that_cannot_share_a_pass_are_refused() {
         );
     };
     refused(together(&mut model, &mut []), "no session");
-    refused(together(&mut model, &mut sessions[..1]), "one session");
-
     let row = model.step_decode(&mut sessions[0]).expect("a lone step");
     refused(
         together(&mut model, &mut sessions),
@@ -398,4 +396,22 @@ fn a_row_that_cannot_commit_stops_no_other_session() {
     model
         .step_decode(&mut sessions[1])
         .expect("the other goes on");
+}
+
+/// A pass of one session has the bits of its own step.
+#[test]
+fn a_session_alone_in_a_pass_gets_the_row_of_its_own_step() {
+    for mut model in [loaded_model(), deep_model()] {
+        let mut sessions = prefilled(&mut model, &PROMPTS[..1], 8);
+        let mut other = prefilled(&mut model, &PROMPTS[..1], 8);
+        for _ in 0..6 {
+            let rows = together(&mut model, &mut sessions).expect("a pass");
+            let alone = model.step_decode(&mut other[0]).expect("a lone step");
+            assert_eq!(bits(&rows[0]), bits(&alone));
+            let token = greedy_token_from_logits(&alone).expect("a token");
+            for session in sessions.iter_mut().chain(&mut other) {
+                model.step_commit(session, token).expect("commit");
+            }
+        }
+    }
 }

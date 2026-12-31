@@ -8,8 +8,10 @@ use super::*;
 /// The smallest capacity bucket, in rows.
 pub(crate) const KV_POOL_MIN_CAPACITY: u64 = 256;
 
-/// At most this many store sets are kept per capacity bucket.
-pub(crate) const KV_POOL_SETS_PER_BUCKET: usize = 4;
+/// At most this many store sets are kept per capacity bucket: those of the
+/// sessions of one pass. With fewer, a session that ends beside others takes
+/// its stores along, and every recording that names them.
+pub(crate) const KV_POOL_SETS_PER_BUCKET: usize = crate::operator::ATTENTION_BY_ROW_MAX_ROWS;
 
 /// The bytes the pool may hold when `MAGNETAR_KV_POOL_BYTES` is unset.
 pub(crate) const DEFAULT_KV_POOL_BYTES: u64 = 1 << 30;

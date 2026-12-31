@@ -695,7 +695,7 @@ fn model_on_the_device_of(executor: &Arc<ReplayingExecutor>) -> ProductionLoaded
 }
 
 /// [`policy`], with room for a whole prompt in one chunk.
-fn whole_prompts() -> ServingPolicy {
+pub(super) fn whole_prompts() -> ServingPolicy {
     ServingPolicy {
         max_step_tokens: 64,
         max_prefill_chunk_tokens: 32,

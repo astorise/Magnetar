@@ -460,10 +460,11 @@ impl<'a> StepServingExecutor<'a> {
     }
 
     /// Runs the decode step of the sessions of `ids` that can share a pass,
-    /// as many at a time as the model takes. Returns those whose step ran, with
-    /// the token it selected. The others run alone. `only` is whether this step
-    /// runs no prompt: the next one is then likely to decode the same sessions,
-    /// whose pass may begin.
+    /// as many at a time as the model takes, or of a single one where the pass
+    /// after it can begin early. Returns those whose step ran, with the token it
+    /// selected. The others run alone. `only` is whether this step runs no
+    /// prompt: the next one is then likely to decode the same sessions, whose
+    /// pass may begin.
     pub(super) fn decode_together(
         &mut self,
         ids: &[ServingSessionId],
@@ -473,6 +474,7 @@ impl<'a> StepServingExecutor<'a> {
         // Waited for on every way out, unless a pass takes it.
         let mut running = self.ahead.take();
         let open = self.active.len();
+        let early = self.model.begins_passes_early();
         if self.lone_steps > 0 {
             self.lone_steps -= 1;
             return ran;
@@ -505,7 +507,12 @@ impl<'a> StepServingExecutor<'a> {
             if sessions.len() > most {
                 sessions.sort_by_cached_key(|(_, session)| self.model.store_order(&session.step));
             }
-            for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
+            // One that guesses its next tokens decodes by itself: its passes
+            // hold several of its own.
+            let gains = |pass: &&mut [(&ServingSessionId, &mut ServingStepSession)]| {
+                pass.len() > 1 || early && pass.iter().all(|(_, session)| session.drafts.is_none())
+            };
+            for pass in sessions.chunks_mut(most).filter(gains) {
                 let started_at = std::time::Instant::now();
                 let ahead = Ahead {
                     running: running.take(),

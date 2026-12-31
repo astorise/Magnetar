@@ -115,6 +115,14 @@ impl ProductionLoadedModel {
         Ok(ATTENTION_BY_ROW_MAX_ROWS)
     }
 
+    /// Whether the Device may begin a pass while the host deals with the one
+    /// before it. A session alone then gains from such a pass too.
+    pub(super) fn begins_passes_early(&self) -> bool {
+        self.launches_ahead
+            && resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)
+                .is_ok_and(|executor| executor.replays_in_background())
+    }
+
     /// The graph of a pass over `rows` sessions. It is the same at every
     /// position (`verify_graphs`): `start` only says where to build it.
     fn shared_graph(&self, start: u64, rows: u64) -> Result<Arc<CachedExtendGraph>, NotShared> {
@@ -160,9 +168,9 @@ impl ProductionLoadedModel {
             return Err(unsupported("no session"));
         };
         let most = self.sessions_per_pass().map_err(NotShared::Unsupported)?;
-        if !(2..=most).contains(&rows) {
+        if rows > most {
             return Err(NotShared::Unsupported(format!(
-                "a pass takes 2 to {most} sessions, not {rows}"
+                "a pass takes {most} sessions at most, not {rows}"
             )));
         }
         if !others.iter().all(|other| first.decodes_beside(other)) {
@@ -376,7 +384,7 @@ impl ProductionLoadedModel {
         positions: &[u64],
     ) -> Option<PassAhead> {
         let recorded = &replayed.recorded.0;
-        if !self.launches_ahead || !recorded.executor.replays_in_background() {
+        if !self.begins_passes_early() {
             return None;
         }
         let next: Vec<u64> = positions.iter().map(|position| position + 1).collect();
