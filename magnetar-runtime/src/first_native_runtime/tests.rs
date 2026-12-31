@@ -6920,6 +6920,8 @@ pub(super) struct ReplayingExecutor {
     /// Fails the Kernel submission this many submissions from now (1 is the
     /// next one); 0 fails none.
     pub(super) fail_submission_in: AtomicU64,
+    /// Has that submission panic instead.
+    pub(super) panic_instead: AtomicBool,
     pub(super) invalidate_next_replay: AtomicBool,
     /// Refuses to replay a capture once the storage of a resource it read or
     /// wrote was replaced, as the CUDA Provider does.
@@ -7020,6 +7022,7 @@ impl ReplayingExecutor {
             state: Mutex::new(ReplayingState::default()),
             fail_capture: AtomicBool::new(false),
             fail_submission_in: AtomicU64::new(0),
+            panic_instead: AtomicBool::new(false),
             invalidate_next_replay: AtomicBool::new(false),
             follow_storage: AtomicBool::new(false),
             one_session_a_step: AtomicBool::new(false),
@@ -7146,6 +7149,10 @@ impl ProviderExecutionApi for ReplayingExecutor {
             self.fail_submission_in
                 .store(countdown - 1, Ordering::SeqCst);
             if countdown == 1 {
+                assert!(
+                    !self.panic_instead.load(Ordering::SeqCst),
+                    "a test asked this submission to panic"
+                );
                 return Err(Self::failure("a test asked this submission to fail"));
             }
         }

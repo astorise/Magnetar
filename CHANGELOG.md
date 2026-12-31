@@ -34,7 +34,8 @@
 - `ProductionServing::submit` accepts requests that speculate, which it refused.
   A served session verifies drafts while it is the only one that decodes, or
   where the sessions of the model cannot share a pass. Its answer is the one it
-  gives without speculation.
+  gives without speculation. A recurrent model, which `generate` refuses to
+  speculate with, answers without drafts and says so.
 - A pass that verifies drafts is captured and replayed on Providers that
   capture steps, as a decode step is. It runs as the next of 1, 2, 4 and 7
   drafts.
