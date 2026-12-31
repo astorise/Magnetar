@@ -1000,52 +1000,9 @@ fn a_restored_session_decodes_under_the_opted_in_model_scope() {
 
 // ---- recurrent state: what cannot be described, and another position --------
 
-/// The canonical fixture with a gated-delta linear-attention first layer, which
-/// keeps a convolution and a delta-rule state and no K/V, and synthetic weights
-/// for that geometry.
+/// The one-layer model of [`hybrid_canonical_fixture`], which keeps no K/V.
 fn hybrid_model() -> ProductionLoadedModel {
-    let mut config = crate::e2e_fixture_config();
-    let layer_count = config.architecture.layer_count as usize;
-    config.linear_attention = Some(crate::LinearAttentionConfig {
-        layers: (0..layer_count).map(|layer| layer == 0).collect(),
-        key_heads: 1,
-        value_heads: 2,
-        key_head_dim: 4,
-        value_head_dim: 4,
-        conv_kernel: 3,
-    });
-    config.attention_output_gate = true;
-    config.norm_weight_offset = Some(1.0);
-    config.tied_embeddings = false;
-    let architecture = architecture_config_from_first_native_model_config(&config);
-
-    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
-    let template = fixture.manifest.tensors[0].clone();
-    fixture.manifest.tensors.clear();
-    payload.bytes_by_name.clear();
-    let mut offset = 0;
-    for (name, shape) in weight_shapes_for_architecture_config(&architecture) {
-        let count = shape.iter().product::<u64>();
-        let norm = name.contains("norm");
-        let bytes: Vec<u8> = (0..count)
-            .flat_map(|index| {
-                let step = ((index * 7 + name.len() as u64) % 13) as f32 - 6.0;
-                let value = if norm { 0.01 * step } else { 0.05 * step };
-                value.to_le_bytes()
-            })
-            .collect();
-        let mut tensor = template.clone();
-        tensor.name = name.clone();
-        tensor.shape = shape;
-        tensor.offset_bytes = Some(offset);
-        tensor.size_bytes = Some(bytes.len() as u64);
-        offset += bytes.len() as u64;
-        fixture.manifest.tensors.push(tensor);
-        payload.bytes_by_name.insert(name, bytes);
-    }
-    fixture.manifest.architecture_config = Some(architecture);
-    fixture.config = config;
-
+    let (fixture, payload) = hybrid_canonical_fixture(1);
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
     let digest = register_inference_component_artifact(

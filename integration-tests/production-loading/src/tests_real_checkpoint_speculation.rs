@@ -4,7 +4,8 @@
 //! the guesses gain.
 //!
 //! Run as `tests_real_checkpoint_qualification.rs` describes, with
-//! `real_checkpoint_speculation` as the test's name.
+//! `real_checkpoint_speculation` as the test's name. That also times one pass of
+//! each length on its own.
 
 use crate::tests_real_checkpoint_qualification::{
     RealCheckpoint, env_usize, load_real_checkpoint, selected_real_providers,
@@ -12,7 +13,8 @@ use crate::tests_real_checkpoint_qualification::{
 use magnetar_runtime::speculative_generation::{SpeculationSettings, SpeculationStats};
 use magnetar_runtime::{
     GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest,
-    ProductionLoadedModel, PromptInput, StopConditions, TokenId, production_model_fixture,
+    ProductionLoadedModel, PromptInput, Provider, StopConditions, TokenId,
+    production_model_fixture,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -64,6 +66,23 @@ Hugo Lefebvre, Paris, 27
 
 /// The answer repeats next to nothing.
 const STORY: &str = "Write a short story about a lighthouse keeper who finds a letter in a bottle.";
+
+fn load(real: &RealCheckpoint, provider: Arc<dyn Provider>) -> ProductionLoadedModel {
+    let fixture = production_model_fixture(
+        real.ingested.manifest.clone(),
+        real.tokenizer_metadata.clone(),
+        Arc::clone(&real.tokenizer),
+    )
+    .expect("the fixture builds");
+    ProductionLoadedModel::load_with_component(
+        fixture,
+        real.ingested.payload_source.as_ref(),
+        real.trust_store.clone(),
+        provider,
+        Some(real.component.clone()),
+    )
+    .expect("the real checkpoint loads")
+}
 
 /// The most guesses of a pass, none first.
 const GUESSES: [usize; 4] = [0, 2, 4, 7];
@@ -128,14 +147,7 @@ fn real_checkpoint_speculation_changes_no_token() {
     let providers = selected_real_providers();
     let max_new_tokens = env_usize("MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS", 150);
     let measured_runs = env_usize("MAGNETAR_QUALIFICATION_MEASURED_RUNS", 5);
-    let RealCheckpoint {
-        ingested,
-        tokenizer_metadata,
-        tokenizer,
-        trust_store,
-        component,
-        ..
-    } = load_real_checkpoint(max_new_tokens);
+    let real = load_real_checkpoint(max_new_tokens);
     let sampled = GenerationParameters {
         greedy: false,
         sampling_enabled: true,
@@ -149,20 +161,7 @@ fn real_checkpoint_speculation_changes_no_token() {
         ("sampled", sampled),
     ];
     for (device, provider) in providers {
-        let fixture = production_model_fixture(
-            ingested.manifest.clone(),
-            tokenizer_metadata.clone(),
-            Arc::clone(&tokenizer),
-        )
-        .expect("the fixture builds");
-        let mut model = ProductionLoadedModel::load_with_component(
-            fixture,
-            ingested.payload_source.as_ref(),
-            trust_store.clone(),
-            provider,
-            Some(component.clone()),
-        )
-        .expect("the real checkpoint loads");
+        let mut model = load(&real, provider);
         let mut summary = format!(
             "### Speculation: {device}\n\n{max_new_tokens} new tokens, tokens per second after \
              the first one: median (range) of {measured_runs} alternating runs.\n\n\
@@ -221,5 +220,63 @@ fn real_checkpoint_speculation_changes_no_token() {
                 .expect("the summary is written");
         }
         assert!(different.is_empty(), "[{device}] {different:#?}");
+    }
+}
+
+/// The time of one pass of each length, between ordinary steps of one session.
+/// No guess is kept. Median and quartiles, once every length is recorded.
+#[test]
+#[ignore = "downloads/holds a ~1GB real checkpoint; manual/nightly qualification profile only"]
+fn real_checkpoint_speculation_times_a_pass_of_each_length() {
+    const CYCLES: usize = 60;
+    const LENGTHS: [usize; 5] = [0, 1, 2, 4, 7];
+    let tokens = LENGTHS.len() * CYCLES + 20;
+    let real = load_real_checkpoint(tokens);
+    let top = |row: &[f32]| {
+        let highest = (0..row.len()).max_by(|a, b| row[*a].total_cmp(&row[*b]));
+        highest.expect("a vocabulary") as TokenId
+    };
+    for (device, provider) in selected_real_providers() {
+        let mut model = load(&real, provider);
+        let prompt = "The lighthouse keeper wrote a line every evening. ".repeat(20);
+        let mut session = model
+            .begin_step_session(PromptInput::PlainText(prompt), tokens)
+            .expect("a session");
+        let logits = model.step_prefill(&mut session).expect("the prompt");
+        model
+            .step_commit(&mut session, top(&logits))
+            .expect("a first token");
+        let mut times = LENGTHS.map(|_| Vec::new());
+        for cycle in 0..CYCLES {
+            for (guesses, times) in LENGTHS.into_iter().zip(&mut times) {
+                let begun = Instant::now();
+                let rows = if guesses == 0 {
+                    vec![model.step_decode(&mut session).expect("a step")]
+                } else {
+                    let guessed = vec![7; guesses];
+                    model.step_verify(&mut session, &guessed).expect("a pass")
+                };
+                let took = begun.elapsed().as_secs_f64() * 1e3;
+                let next = top(&rows[0]);
+                if guesses == 0 {
+                    model.step_commit(&mut session, next).expect("commit");
+                } else {
+                    (model.step_commit_verified(&mut session, 0, next)).expect("commit");
+                }
+                // The first runs operator by operator, the second is recorded.
+                if cycle >= 5 {
+                    times.push(took);
+                }
+            }
+        }
+        for (guesses, mut times) in LENGTHS.into_iter().zip(times) {
+            times.sort_by(f64::total_cmp);
+            let [low, median, high] = [1, 2, 3].map(|quarter| times[times.len() * quarter / 4]);
+            eprintln!(
+                "[{device}] a pass over {guesses} guesses: {median:.2} ms ({low:.2}-{high:.2})"
+            );
+        }
+        model.step_finish(&mut session).expect("finish");
+        model.unload().expect("the real checkpoint unloads");
     }
 }

@@ -183,6 +183,52 @@ fn cancelled_verify_pass_leaves_no_state_for_the_next_session() {
     assert_eq!(decode_greedily(&mut model, &mut next, logits, 3), expected);
 }
 
+/// A verification pass writes past the committed rows of the stores. Those
+/// keep every bit, while the pass is pending and once it is cancelled.
+#[test]
+fn a_cancelled_verify_pass_leaves_the_committed_rows_as_they_were() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens), 8)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut step).expect("prefill");
+    let first = greedy_token_from_logits(&logits).unwrap();
+    model.step_commit(&mut step, first).expect("commit");
+
+    let key = E2eRuntimeModelExecutionEngine::kv_state_key(&step.request);
+    let layers = model.execution_engine.kv_states.lock().unwrap()[&key]
+        .layer_kv
+        .clone();
+    let rows = step.committed_rows() as usize;
+    // Each store's committed rows, and those after them.
+    let stores = |model: &ProductionLoadedModel| -> Vec<[Vec<u32>; 2]> {
+        let provider = resolve_kernel_execution_provider(&model.runtime, &model.provider_binding)
+            .expect("the model's Provider");
+        (layers.values())
+            .flat_map(|layer| [&layer.k, &layer.v])
+            .map(|store| {
+                let tensor = provider.read_tensor(store).expect("a resident store");
+                let width = tensor.data.len() / tensor.shape[0] as usize;
+                let (committed, after) = tensor.data.split_at(rows * width);
+                [committed, after].map(|rows| rows.iter().map(|value| value.to_bits()).collect())
+            })
+            .collect()
+    };
+    let before = stores(&model);
+    assert!(!before.is_empty());
+
+    model.step_verify(&mut step, &[1, 2]).expect("verify");
+    let pending = stores(&model);
+    model.step_cancel(&mut step).expect("cancel");
+    let cancelled = stores(&model);
+    for (store, before) in before.iter().enumerate() {
+        assert_ne!(pending[store][1], before[1], "the pass wrote its rows");
+        assert_eq!(pending[store][0], before[0]);
+        assert_eq!(cancelled[store][0], before[0]);
+    }
+}
+
 /// Verification over bf16 stores is Unsupported and changes nothing: the
 /// session stays committed and its tokens are unaffected.
 #[test]
@@ -517,6 +563,7 @@ fn serving_refuses_the_settings_it_does_not_carry() {
             enabled: true,
             ..SpeculationSettings::default()
         });
+    speculative.parameters.kv_precisions = Some(KvPrecisions::default());
     assert!(matches!(
         refused(speculative),
         ServingError::InvalidRequest { .. }
@@ -1146,7 +1193,7 @@ fn a_revocation_cancels_or_fails_a_served_step() {
                 );
             }
         }
-        let after = executor.decode(id);
+        let after = executor.decode(id, false);
         if policy == RevocationInFlightPolicy::AllowToComplete {
             assert!(
                 !matches!(&after, StepOutcome::Failed(reason)

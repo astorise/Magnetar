@@ -163,13 +163,13 @@ impl VerifyTarget for PrefilledTarget<'_> {
     }
 }
 
-fn speculation_failed(error: SpeculationError) -> InferenceApiError {
+pub(super) fn speculation_failed(error: SpeculationError) -> InferenceApiError {
     InferenceApiError::GenerationFailed {
         reason: error.to_string(),
     }
 }
 
-fn control_failed(error: SpeculationControlError) -> InferenceApiError {
+pub(super) fn control_failed(error: SpeculationControlError) -> InferenceApiError {
     InferenceApiError::GenerationFailed {
         reason: error.to_string(),
     }
@@ -178,7 +178,7 @@ fn control_failed(error: SpeculationControlError) -> InferenceApiError {
 /// The speculation settings a request runs with: the requested ones, with the
 /// process-wide kill switch (`MAGNETAR_DISABLE_SPECULATION`, passed in as
 /// `disable_env`) applied. A disabled result takes the target-only path.
-fn speculation_for_request(
+pub(super) fn speculation_for_request(
     requested: &SpeculationSettings,
     disable_env: Option<&str>,
 ) -> SpeculationSettings {
@@ -423,11 +423,41 @@ impl ProductionLoadedModel {
             .is_some_and(|graphs| graphs.recurrent)
     }
 
-    /// Whether the model's KV stores are quantized, as resolved by the last
-    /// prefill.
-    fn kv_stores_quantized(&self) -> bool {
-        self.kv_precision_resolution()
-            .is_some_and(|resolution| kv_quantization_mode(resolution.resolved).is_some())
+    /// Why `session`, whose prompt ran, cannot speculate. The request then
+    /// goes on without drafts and reports the diagnostic, rather than have its
+    /// opt-in ignored in silence. A recurrent model refuses the request.
+    pub(super) fn speculation_refusal(
+        &mut self,
+        session: &FirstNativeStepSession,
+    ) -> Result<Option<GenerationDiagnostic>, InferenceApiError> {
+        let unsupported = |message: &str| {
+            Ok(Some(GenerationDiagnostic {
+                kind: GenerationDiagnosticKind::SpeculationUnsupported,
+                message: message.into(),
+            }))
+        };
+        if !self.graph_cache.supports_extend_graph() {
+            return unsupported(
+                "the Model Instance's Component lacks build-extend-graph; generation continued target-only",
+            );
+        }
+        let request = session.generation_request();
+        if self.prompt_graphs_recurrent(request.input_token_ids.len()) {
+            return Err(InferenceApiError::Unsupported {
+                reason: "speculative decoding is not supported on recurrent models".into(),
+            });
+        }
+        // Verification writes drafted rows in place, which only f32 stores
+        // support.
+        let quantized = (self.execution_engine)
+            .decode_kv_state(&mut self.runtime, request)
+            .is_ok_and(|state| state.compatibility.quantization_mode.is_some());
+        if quantized {
+            return unsupported(
+                "speculative verification requires f32 KV stores; generation continued target-only",
+            );
+        }
+        Ok(None)
     }
 
     /// Whether the registration `entry` may serve `prompt` under `session` for a
@@ -617,63 +647,28 @@ impl ProductionLoadedModel {
         let first = selector.select(session.committed_tokens(), logits)?;
         self.step_commit(session, first)?;
 
-        let speculate = speculation.enabled;
-        if speculate && !self.graph_cache.supports_extend_graph() {
-            let mut generation = self.run_plain(
-                session,
-                &mut selector,
-                max_new_tokens,
-                eos,
-                first,
-                should_cancel,
-                on_token,
-            )?;
-            generation.speculation_unsupported = Some(GenerationDiagnostic {
-                kind: GenerationDiagnosticKind::SpeculationUnsupported,
-                message: "the Model Instance's Component lacks build-extend-graph; generation continued target-only".into(),
-            });
-            return Ok(generation);
-        }
-        if speculate && self.prompt_graphs_recurrent(prompt.len()) {
-            return Err(InferenceApiError::Unsupported {
-                reason: "speculative decoding is not supported on recurrent models".into(),
-            });
-        }
-        // Verification writes drafted rows in place, which only f32 stores
-        // support. A quantized model keeps the target-only path: same tokens,
-        // no drafts, and an explicit diagnostic rather than silently ignoring
-        // the request's speculation opt-in.
-        if speculate && self.kv_stores_quantized() {
-            let mut generation = self.run_plain(
-                session,
-                &mut selector,
-                max_new_tokens,
-                eos,
-                first,
-                should_cancel,
-                on_token,
-            )?;
-            generation.speculation_unsupported = Some(GenerationDiagnostic {
-                kind: GenerationDiagnosticKind::SpeculationUnsupported,
-                message: "speculative verification requires f32 KV stores; generation continued target-only".into(),
-            });
-            return Ok(generation);
-        }
-        if speculate {
-            return self.run_speculative(
-                session,
-                &mut selector,
-                prompt,
-                max_new_tokens,
-                speculation,
-                eos,
-                first,
-                propose,
-                should_cancel,
-                on_token,
-            );
-        }
-        self.run_plain(
+        let refusal = if speculation.enabled {
+            match self.speculation_refusal(session)? {
+                None => {
+                    return self.run_speculative(
+                        session,
+                        &mut selector,
+                        prompt,
+                        max_new_tokens,
+                        speculation,
+                        eos,
+                        first,
+                        propose,
+                        should_cancel,
+                        on_token,
+                    );
+                }
+                refusal => refusal,
+            }
+        } else {
+            None
+        };
+        let mut generation = self.run_plain(
             session,
             &mut selector,
             max_new_tokens,
@@ -681,7 +676,9 @@ impl ProductionLoadedModel {
             first,
             should_cancel,
             on_token,
-        )
+        )?;
+        generation.speculation_unsupported = refusal;
+        Ok(generation)
     }
 
     /// Target-only decode: one step per token.
@@ -707,8 +704,7 @@ impl ProductionLoadedModel {
             if should_cancel(generated.len()) {
                 break FinishReason::Cancelled;
             }
-            let logits = self.step_decode(session)?;
-            token = selector.select(session.committed_tokens(), logits)?;
+            token = selector.decode(self, session)?;
             self.step_commit(session, token)?;
         };
         Ok(StepGeneration {
