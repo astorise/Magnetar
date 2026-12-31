@@ -205,6 +205,36 @@ impl StepReplay {
 }
 
 impl E2eRuntimeModelExecutionEngine {
+    /// Ends the oldest groups, never the latest, while the passes hold more
+    /// than recorded prompts may (`MAGNETAR_PREFILL_REPLAY_BYTES`). The two
+    /// kinds are counted apart.
+    pub(in crate::first_native_runtime) fn bound_shared_passes(&self, runtime: &Runtime) {
+        let mut held: BTreeMap<&str, u64> = BTreeMap::new();
+        for allocation in runtime.memory().allocations() {
+            if allocation.state == MemoryAllocationState::Active
+                && let MemoryAllocationOwner::Session(owner) = &allocation.request.owner
+                && owner.starts_with(NAMESPACE_PREFIX)
+            {
+                *held.entry(owner).or_default() += allocation.request.size_bytes;
+            }
+        }
+        let budget = (self.step_replay.0.prefill_intermediate_bytes).load(Ordering::Relaxed);
+        let mut total: u64 = held.values().sum();
+        self.step_replay.with_shared_passes(|passes| {
+            let older = passes.0.len().saturating_sub(1);
+            let older: Vec<SharedPassKey> = (passes.0.iter().take(older))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in older {
+                if total <= budget {
+                    break;
+                }
+                total -= held.remove(key.namespace().as_str()).unwrap_or_default();
+                passes.forget(|it| *it == key);
+            }
+        });
+    }
+
     /// Releases what the passes of groups that ended left in their namespaces.
     /// Says whether there was anything.
     pub(in crate::first_native_runtime) fn release_ended_shared_passes(
