@@ -68,7 +68,7 @@ def at_once(mode, count):
     begin = max(times[0] for times, _ in out.values())
     end = min(times[-1] for times, _ in out.values())
     pieces = sum(begin < at <= end for times, _ in out.values() for at in times)
-    return out, pieces / (end - begin)
+    return out, pieces / max(end - begin, 1e-3)
 
 
 servers = {}

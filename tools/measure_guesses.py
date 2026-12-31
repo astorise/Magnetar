@@ -49,7 +49,7 @@ try:
         for d in (DRAFTS if repeat % 2 == 0 else DRAFTS[::-1]):
             for name, prompt in ASKS.items():
                 out = {}; ask(d, prompt, out, 0); _, times, got = out[0]
-                alone.setdefault((name, d), []).append((tokens[prompt] - 1) / (times[-1] - times[0])); differ += got != text[prompt]
+                alone.setdefault((name, d), []).append((tokens[prompt] - 1) / max(times[-1] - times[0], 1e-3)); differ += got != text[prompt]
             out = {}; threads = [threading.Thread(target=ask, args=(d, p, out, i)) for i, p in enumerate(FOUR)]
             begin = time.time(); [t.start() for t in threads]; [t.join() for t in threads]
             end = max(times[-1] for _, times, _ in out.values())
