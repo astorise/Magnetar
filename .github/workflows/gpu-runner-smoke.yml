@@ -24,7 +24,7 @@ name: GPU Runner Smoke Test
 #
 # Step groups: a manual dispatch's `suite` input picks groups (dense,
 # long-context, gguf, multi-gpu, moe, gemma, kv, hybrid, external-kernel,
-# sampling); its default,
+# sampling, tensor-cores); its default,
 # "standard", leaves out the long-context campaigns (Tensor Cores on and off,
 # about a third of the run) and the TurboQuant KV checks (kv), which the daily
 # schedule still runs with every other group. TurboQuant's gains are measured
@@ -35,11 +35,12 @@ on:
       suite:
         description: >-
           Comma-separated groups to run: dense, long-context, gguf,
-          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling, speculation; or "standard" (all but
+          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling, speculation, tensor-cores; or "standard" (all but
           long-context and kv) or "all".
           "latent" (the f32 latent history's context ceiling, 16.7 GB to download), "sampling"
-          (the keep-sampling-on-device read-back evidence) and "speculation" (the same tokens with
-          and without speculation, and its gain) are never part of
+          (the keep-sampling-on-device read-back evidence), "speculation" (the same tokens with
+          and without speculation, and its gain) and "tensor-cores" (prompts on the Tensor Cores
+          against the CUDA cores, 48 texts) are never part of
           "standard" or "all". The daily schedule always runs "all".
         required: false
         default: standard
@@ -76,7 +77,7 @@ jobs:
             *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp,external-kernel" ;;
             *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp,external-kernel" ;;
           esac
-          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent sampling speculation; do
+          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent sampling speculation tensor-cores; do
             var="SUITE_$(echo "$group" | tr 'a-z-' 'A-Z_')"
             case ",$suite," in
               *",$group,"*) echo "$var=true" >> "$GITHUB_ENV"; echo "$group: on" ;;
@@ -85,7 +86,7 @@ jobs:
           done
           for group in $(echo "$suite" | tr ',' ' '); do
             case "$group" in
-              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent|sampling|speculation) ;;
+              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent|sampling|speculation|tensor-cores) ;;
               *) echo "::error::unknown suite group: $group"; exit 1 ;;
             esac
           done
@@ -202,7 +203,7 @@ jobs:
         # step) and would otherwise panic here for a missing env var.
         run: cargo test --locked --manifest-path integration-tests/production-loading/Cargo.toml tests_production_loading -- --include-ignored
       - name: Download the pinned real Qwen2.5-0.5B-Instruct checkpoint
-        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true' || env.SUITE_SAMPLING == 'true' || env.SUITE_SPECULATION == 'true') }}
+        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true' || env.SUITE_SAMPLING == 'true' || env.SUITE_SPECULATION == 'true' || env.SUITE_TENSOR_CORES == 'true') }}
         # implement-production-qwen-model-loading task 12.4/12.5: pinned by
         # exact revision; `tests_real_checkpoint_smoke.rs` independently
         # verifies model.safetensors' real sha256 against the digest that
@@ -2359,6 +2360,30 @@ jobs:
           mkdir -p "$dir"
           export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_speculation -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+      - name: Prompts on the Tensor Cores against the CUDA cores (A3)
+        # run-short-prompts-on-tensor-cores: 48 texts cut to five lengths, on
+        # one GPU with the Tensor Cores off, then on. The same 128 greedy
+        # tokens and a perplexity within 0.5 % (docs/owner-decisions.md, A3),
+        # or the step fails. The suite was requested, so an empty checkpoint
+        # directory fails the step instead of skipping.
+        if: ${{ !cancelled() && env.SUITE_TENSOR_CORES == 'true' }}
+        timeout-minutes: 90
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          RUST_MIN_STACK: "16777216"
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -z "${MAGNETAR_QWEN_REAL_CHECKPOINT_DIR:-}" ]; then
+            echo "::warning::MAGNETAR_QWEN_REAL_CHECKPOINT_DIR is empty: the tensor-cores suite was requested, but the real checkpoint was not downloaded"
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/qualification-reports/tensor-cores"
+          mkdir -p "$dir"
+          export MAGNETAR_QWEN_GPTQ_REFERENCE_DIR="$MAGNETAR_QWEN_REAL_CHECKPOINT_DIR"
+          export MAGNETAR_TENSOR_CORE_QUALITY_REPORT="$dir/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml tensor_core_prompts_keep_the_quality_on_cuda -- --ignored --nocapture 2>&1 | tee "$dir/run.log"
+          cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
       - name: GPU peer-to-peer readiness, again (diagnostic)
         # The readiness printed at the start, repeated where the job's log
         # tail keeps it.

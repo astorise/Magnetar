@@ -28,6 +28,8 @@ Largest error, in parts of the largest output, over activations of both signs an
 
 What is left with two terms is the activation's own rounding to 16 bits.
 
+A product whose inner length or column count is not a multiple of 8 takes the Kernels without a pipeline, which this change leaves alone. They still truncate, so the Provider's test holds them to 5e-5 where it holds the others to 4e-6.
+
 The gated residual of Qwen4-Exp projects 10,240 inners. It took a slower Kernel because of the truncation. It takes this one now: a call for 4,032 tokens takes 12.1 ms over compact weights and 14.8 over F32 ones, and the two results are at most 4.9e-7 apart ([run 52895061776](https://github.com/astorise/Magnetar-provider-CUDA/actions/runs/52895061776)).
 
 ### D3. Three terms below 64 rows
@@ -45,6 +47,12 @@ A prompt of 16 rows therefore takes 9.1 ms, more than one of 32.
 The blocks are instances of one template, with one weight or two. They replace both Kernels of 128 x 64. Two weights leave no room in shared memory for four slices, so the gated matmul has two blocks.
 
 ## Measurement
+
+None of these figures is of the Provider that `repositories.lock` pins, which does not have these Kernels. The Kernels measured are those of [astorise/Magnetar-provider-CUDA#159](https://github.com/astorise/Magnetar-provider-CUDA/pull/159) at 636802b. Its later commits change only tests. The Kernels before are those of its base, 5d6ca52.
+
+- The prompt passes were timed on the branch `claude/measure-prompt-passes`. It holds these Kernels and a program that times them.
+- The service and the quality were measured with 2cb531c before and de259bb after: the same two sets of Kernels, each with the Provider's part of `replay-passes-over-any-stores`.
+- The quality test and the Runtime are those of this branch at 7b51c5c0. The service ran on a Runtime with counters of time.
 
 Matmuls, attention, rotary embedding, cache writes and norms of the 24 layers of `Qwen2.5-0.5B`, over BF16 weights:
 
