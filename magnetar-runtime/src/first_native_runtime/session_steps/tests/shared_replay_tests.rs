@@ -81,6 +81,22 @@ impl Groups {
         }
     }
 
+    /// [`Self::step`] of two sessions under an adapter of their own, whose
+    /// passes have a recording of their own.
+    fn step_under(&mut self, adapter: usize, pair: [usize; 2]) -> Ran {
+        let digest = format!("sha256:{}", adapter.to_string().repeat(64));
+        let adapters = AdapterSetId::from_adapters([AdapterArtifactId::new(
+            AdapterName::new("lora").expect("name is valid"),
+            AdapterRevision::new("r1").expect("revision is valid"),
+            AdapterDigest::parse(digest).expect("digest is valid"),
+        )]);
+        for member in pair {
+            let parameters = &mut self.sessions[member].request.parameters;
+            parameters.adapter_set = Some(adapters.clone());
+        }
+        self.step(&pair)
+    }
+
     /// Adds a session whose prompt is read in parts: its stores are its own,
     /// with room for its `max_new` tokens and no more.
     fn add_with_own_stores(&mut self, prompt: &str, max_new: usize) -> usize {
@@ -127,6 +143,18 @@ impl Groups {
             .filter(|group| group.starts_with("shared-pass-"))
             .collect::<BTreeSet<_>>()
             .len()
+    }
+
+    /// The memory the passes hold.
+    fn bytes_of_passes(&self) -> u64 {
+        (self.model.runtime.memory().allocations())
+            .filter(|held| {
+                held.state == MemoryAllocationState::Active
+                    && matches!(&held.request.owner, MemoryAllocationOwner::Session(owner)
+                        if owner.starts_with("shared-pass-"))
+            })
+            .map(|held| held.request.size_bytes)
+            .sum()
     }
 
     /// Whether the passes left something in the Memory Manager or in the
@@ -231,19 +259,7 @@ fn a_provider_that_keeps_to_the_captured_stores_runs_per_node() {
 #[test]
 fn a_bounded_number_of_passes_keep_a_recording() {
     let mut groups = Groups::of(&["abcdefgh", "hi", "hey you", "hi there"]);
-    let under = |groups: &mut Groups, adapter: usize, pair: [usize; 2]| {
-        let digest = format!("sha256:{}", adapter.to_string().repeat(64));
-        let adapters = AdapterSetId::from_adapters([AdapterArtifactId::new(
-            AdapterName::new("lora").expect("name is valid"),
-            AdapterRevision::new("r1").expect("revision is valid"),
-            AdapterDigest::parse(digest).expect("digest is valid"),
-        )]);
-        for member in pair {
-            let parameters = &mut groups.sessions[member].request.parameters;
-            parameters.adapter_set = Some(adapters.clone());
-        }
-        groups.step(&pair)
-    };
+    let under = Groups::step_under;
     for adapter in 0..10 {
         let pair = if adapter % 2 == 0 { [0, 1] } else { [2, 3] };
         assert_eq!(under(&mut groups, adapter, pair), PerNode);
@@ -315,6 +331,79 @@ fn a_capture_that_cannot_take_its_inputs_leaves_nothing() {
     assert_eq!(ran, [PerNode, Captured, Replayed]);
 }
 
+/// A pass that fails or panics half way, whether it runs per node or is being
+/// captured, leaves its sessions as they were and no capture open. The group
+/// goes on, and nothing of it is left once its requests end.
+#[test]
+fn a_pass_that_stops_half_way_costs_no_session() {
+    for panics in [false, true] {
+        for before in [0, 1] {
+            let context = format!("panics: {panics}, passes before: {before}");
+            let mut groups = Groups::of(&PROMPTS);
+            for _ in 0..before {
+                assert_eq!(groups.step(&[0, 1, 2]), PerNode);
+            }
+            let executor = groups.executor.clone();
+            executor.panic_instead.store(panics, Ordering::SeqCst);
+            executor.fail_submission_in.store(9, Ordering::SeqCst);
+            // A failed capture alone costs its pass nothing: it runs per node.
+            let expected = if before == 1 && !panics {
+                assert_eq!(groups.step(&[0, 1, 2]), PerNode, "{context}");
+                [PerNode; 3]
+            } else {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (groups.model).step_decode_together(rows(groups.sessions.iter_mut()))
+                }));
+                match ran {
+                    Ok(ran) => assert!(
+                        !panics && matches!(ran, Err(NotShared::Failed(_))),
+                        "{context}: {ran:?}"
+                    ),
+                    Err(_) => assert!(panics, "{context}"),
+                }
+                let again = [PerNode, Captured, Replayed, Replayed];
+                [again[before], again[before + 1], again[before + 2]]
+            };
+            assert_eq!(executor.fail_submission_in.load(Ordering::SeqCst), 0);
+            let capturing = executor.state.lock().unwrap().recording.is_some();
+            assert!(!capturing, "{context}");
+            let ran = [[0, 1, 2]; 3].map(|it| groups.step(&it));
+            assert_eq!(ran, expected, "{context}");
+            groups.finish_all();
+            groups.model.release_free_kv_sets();
+            assert_eq!((groups.recordings(), groups.captures()), (0, 0));
+            assert!(!groups.left(), "{context}");
+        }
+    }
+}
+
+/// The passes hold no more memory together than they may, whatever their
+/// number: the one that served last gives its recording up.
+#[test]
+fn the_recordings_stay_within_their_memory() {
+    let mut groups = Groups::of(&PROMPTS);
+    let ran = [0; 3].map(|adapter| groups.step_under(adapter, [0, 1]));
+    assert_eq!(ran, [PerNode, Captured, Replayed]);
+    let one = groups.bytes_of_passes();
+    assert!(one > 0);
+    let replay = groups.model.step_replay.clone();
+    replay.set_prefill_intermediate_bytes(2 * one);
+    for adapter in [1, 2] {
+        // The first is used again: the second is the one that goes.
+        assert_eq!(groups.step_under(0, [1, 2]), Replayed);
+        let ran = [adapter; 3].map(|adapter| groups.step_under(adapter, [0, 1]));
+        assert_eq!(ran, [PerNode, Captured, Replayed]);
+        assert_eq!(groups.recordings(), 2);
+        assert_eq!(groups.bytes_of_passes(), 2 * one);
+    }
+    assert_eq!(groups.step_under(1, [0, 1]), PerNode, "it was given up");
+    // A pass that needs more than that alone keeps its own recording.
+    replay.set_prefill_intermediate_bytes(1);
+    let ran = [3; 3].map(|adapter| groups.step_under(adapter, [2, 0]));
+    assert_eq!(ran, [PerNode, Captured, Replayed]);
+    assert_eq!(groups.recordings(), 1);
+}
+
 /// A recording the Provider no longer replays is made again.
 #[test]
 fn a_group_captures_again_once_its_recording_is_invalid() {
@@ -358,7 +447,7 @@ fn the_next_requests_replay_the_pass_of_the_ones_before() {
     let own = groups.add_with_own_stores("hi there", 8);
     let ran = [[0, 1], [2, own], [own, 0]].map(|it| groups.step(&it));
     assert_eq!(ran, [Replayed; 3]);
-    groups.finish(own);
+    (groups.model.step_cancel(&mut groups.sessions[own])).expect("cancelled");
     assert_eq!(groups.step(&[1, 2]), Replayed, "its stores are gone");
     (0..own).for_each(|member| groups.finish(member));
     assert!(groups.model.release_free_kv_sets());
