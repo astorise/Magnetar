@@ -69,7 +69,19 @@ A service then answered short chats for 40 s with each number of clients, before
 
 The passes of 64 rows are replays and include the host's part.
 
-QUALITY
+Decision A3 allows a default that gives the reference's tokens and moves the perplexity by 0.5 % at most. The reference here is the same Provider with its Tensor Cores off (`MAGNETAR_CUDA_TENSOR_CORES=0`). Each of 48 texts was cut to a number of tokens and continued with 128 greedy tokens; the logits and the perplexity are those of the 128 tokens that follow it in the text ([run 52901036838](https://github.com/astorise/Magnetar/actions/runs/52901036838), `Qwen2.5-0.5B-Instruct`):
+
+| Prompt | Kernels | Same 128 tokens | Perplexity, change | Largest logit difference | First token, CUDA cores → Tensor Cores |
+| --- | --- | --- | --- | --- | --- |
+| 64 | before | 48 of 48 | under 0.0001 % | 2.2e-3 | 24.6 → 22.1 ms |
+| 512 | before | 48 of 48 | under 0.0001 % | 2.2e-3 | 184.6 → 53.7 ms |
+| 24 | after | 48 of 48 | 0.0001 % | 1.5e-3 | 15.4 → 9.1 ms |
+| 40 | after | 48 of 48 | 0.0001 % | 1.4e-3 | 22.4 → 12.1 ms |
+| 63 | after | 48 of 48 | 0.0001 % | 1.2e-3 | 24.7 → 10.5 ms |
+| 64 | after | 48 of 48 | under 0.0001 % | 1.2e-3 | 24.6 → 10.5 ms |
+| 512 | after | 48 of 48 | under 0.0001 % | 1.3e-3 | 184.5 → 49.1 ms |
+
+A3 allows them as a default at every length. From 64 tokens, where the Kernels before already used the Tensor Cores, the logits are now closer to the reference.
 
 ## Risks
 
