@@ -101,7 +101,7 @@ jobs:
             git -C "providers/$1" checkout -q "$3"
           }
           fetch cpu Magnetar-provider-CPU 2806970b99f60650098452d3be76f6744cde2d0c
-          fetch cuda Magnetar-provider-CUDA 631b8b5754c50574166364ce893f46857483c917
+          fetch cuda Magnetar-provider-CUDA 2cb531cf68ba593d4aa867dda80e0af8469f9544
       - name: The CUDA Provider's tests on real hardware
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -115,7 +115,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for version in before:5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c after:396bd990d5b5faac546984cafea042e7cef49f47; do
+          for version in before:5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c after:e75fc64080aac27297d88df0bb9ee61914e914a3; do
             git checkout -q "${version#*:}"
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
             cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
