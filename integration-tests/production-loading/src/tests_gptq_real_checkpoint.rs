@@ -99,7 +99,7 @@ fn real_public_awq_checkpoint_generates_on_cuda() {
 
 /// Ingests `profile`, and its tokenizer, from the directory `dir_env` names,
 /// and tells when that began, its digest verified.
-fn ingest(
+pub(crate) fn ingest(
     dir_env: &str,
     profile: &RealCheckpointProfile,
 ) -> (
@@ -136,10 +136,10 @@ fn ingest(
 }
 
 /// A checkpoint, and the blocks its projections are kept as.
-struct Checkpoint {
+pub(crate) struct Checkpoint {
     name: &'static str,
-    dir_env: &'static str,
-    profile: &'static RealCheckpointProfile,
+    pub(crate) dir_env: &'static str,
+    pub(crate) profile: &'static RealCheckpointProfile,
     /// `None` for a full-precision one.
     blocks: Option<PackedWeightFormat>,
 }
@@ -158,7 +158,7 @@ const AWQ: Checkpoint = Checkpoint {
     blocks: Some(PackedWeightFormat::Q4Zp),
 };
 
-const UNQUANTIZED: Checkpoint = Checkpoint {
+pub(crate) const UNQUANTIZED: Checkpoint = Checkpoint {
     name: "unquantized",
     dir_env: "MAGNETAR_QWEN_GPTQ_REFERENCE_DIR",
     profile: &QWEN2_5_0_5B_INSTRUCT,
