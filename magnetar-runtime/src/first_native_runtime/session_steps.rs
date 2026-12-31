@@ -36,6 +36,7 @@ mod tests;
 mod arrivals;
 mod lifecycle;
 mod offload;
+mod pass_ahead;
 mod prefill;
 mod prefix;
 mod recorded_pass;

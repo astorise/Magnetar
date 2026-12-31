@@ -6975,6 +6975,23 @@ pub(super) struct ReplayingExecutor {
     pub(super) logits_rows: Mutex<Vec<u64>>,
     /// Weights reported held in two bytes a value.
     pub(super) compact_weights: Mutex<Option<BTreeSet<TensorResourceId>>>,
+    /// Runs a replay over given stores only once something reads what it
+    /// writes, as late as a Device could. Until then, nothing else may run,
+    /// and nothing may be written or released.
+    pub(super) in_background: AtomicBool,
+    pub(super) running: Mutex<Option<ReplayOnDevice>>,
+    /// Has it refuse the replay this many from now (1 is the next one); 0
+    /// refuses none.
+    pub(super) refuse_in_background: AtomicU64,
+    /// How many it was given.
+    pub(super) given_in_background: AtomicU64,
+}
+
+/// A replay that [`ReplayingExecutor::in_background`] keeps for later.
+pub(super) struct ReplayOnDevice {
+    capture: StepCaptureId,
+    inputs: Vec<(TensorResourceId, HostTensor)>,
+    stores: BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
 }
 
 #[derive(Default)]
@@ -7067,7 +7084,24 @@ impl ReplayingExecutor {
             skew_kernel: Mutex::default(),
             logits_rows: Mutex::default(),
             compact_weights: Mutex::default(),
+            in_background: AtomicBool::new(false),
+            running: Mutex::default(),
+            refuse_in_background: AtomicU64::new(0),
+            given_in_background: AtomicU64::new(0),
         }
+    }
+
+    /// Runs what the Device was given, which a read of its results waits for.
+    fn wait(&self) {
+        if let Some(it) = self.running.lock().unwrap().take() {
+            self.replay(&it.capture, 0, it.inputs, &it.stores)
+                .expect("the replay runs");
+        }
+    }
+
+    fn assert_idle(&self) {
+        let running = self.running.lock().unwrap().is_some();
+        assert!(!running, "the Device is at a pass that nobody waited for");
     }
 
     fn skew(&self, advertisement: &KernelAdvertisement, invocation: &KernelInvocation) {
@@ -7157,6 +7191,7 @@ impl ReplayingExecutor {
 
     /// Notes that `id` has other storage from now on.
     fn replace_storage(&self, id: &TensorResourceId) {
+        self.assert_idle();
         *self
             .state
             .lock()
@@ -7176,6 +7211,7 @@ impl ReplayingExecutor {
     }
 
     pub(super) fn poison_if_recording(&self) {
+        self.assert_idle();
         if let Some(recording) = self.state.lock().unwrap().recording.as_mut() {
             recording.poisoned = true;
         }
@@ -7240,6 +7276,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         invocation: &KernelInvocation,
         memory: &mut MemoryManager,
     ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        self.assert_idle();
         let countdown = self.fail_submission_in.load(Ordering::SeqCst);
         if countdown > 0 {
             self.fail_submission_in
@@ -7326,6 +7363,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         Ok(())
     }
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        self.wait();
         if self.state.lock().unwrap().latest_replay_wrote(id) {
             self.replayed_reads.fetch_add(1, Ordering::SeqCst);
         }
@@ -7523,6 +7561,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         &self,
         request: &StepCaptureRequest,
     ) -> Result<(), ProviderExecutionError> {
+        self.assert_idle();
         self.capture_attempts.fetch_add(1, Ordering::SeqCst);
         if self.refuse_capture_memory.load(Ordering::SeqCst) {
             return Err(ProviderExecutionError::new(
@@ -7574,6 +7613,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         offset: u64,
         inputs: Vec<(TensorResourceId, HostTensor)>,
     ) -> Result<(), StepReplayError> {
+        self.assert_idle();
         self.replay(id, offset, inputs, &BTreeMap::new())
     }
     fn replays_on_other_stores(&self) -> bool {
@@ -7594,9 +7634,30 @@ impl ProviderExecutionApi for ReplayingExecutor {
         let stores = (captured.replay_on(&inputs, stores, held))
             .map_err(|reason| StepReplayError::Invalidated { reason })?
             .stores;
-        self.replay(id, 0, inputs, &stores)
+        self.assert_idle();
+        if !self.in_background.load(Ordering::SeqCst) {
+            return self.replay(id, 0, inputs, &stores);
+        }
+        let countdown = self.refuse_in_background.load(Ordering::SeqCst);
+        (self.refuse_in_background).store(countdown.saturating_sub(1), Ordering::SeqCst);
+        if countdown == 1 {
+            return Err(StepReplayError::Invalidated {
+                reason: "a test asked to refuse it".into(),
+            });
+        }
+        self.given_in_background.fetch_add(1, Ordering::SeqCst);
+        *self.running.lock().unwrap() = Some(ReplayOnDevice {
+            capture: id.clone(),
+            inputs,
+            stores,
+        });
+        Ok(())
+    }
+    fn replays_in_background(&self) -> bool {
+        self.in_background.load(Ordering::SeqCst)
     }
     fn release_step_capture(&self, id: &StepCaptureId) {
+        self.assert_idle();
         self.state.lock().unwrap().captures.remove(id);
     }
     /// An independent greedy selection over the stored logits row, as a
@@ -7611,6 +7672,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         if !self.selects_row(row) {
             return None;
         }
+        self.wait();
         let tensor = self.inner.read_tensor(logits)?;
         let columns = *tensor.shape.last()? as usize;
         let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];
@@ -7643,6 +7705,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         if !self.selects_row(row) {
             return None;
         }
+        self.wait();
         let tensor = self.inner.read_tensor(logits)?;
         let columns = *tensor.shape.last()? as usize;
         let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];

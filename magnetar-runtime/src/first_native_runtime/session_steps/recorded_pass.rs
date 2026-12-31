@@ -1,9 +1,11 @@
 //! Decode passes that record themselves: a pass over several rows runs per node
 //! the first time, is captured the second and replayed from then on.
 
+use super::pass_ahead::PassAhead;
 use super::*;
 use crate::first_native_runtime::engine::{
-    RecordedDecodeStep, RecordingStage, STEP_ADVANCING_ATTRIBUTES, SharedPassKey, shared_pass_input,
+    RecordedDecodeStep, RecordedDecodeStepHandle, RecordingStage, STEP_ADVANCING_ATTRIBUTES,
+    SharedPassKey, shared_pass_input,
 };
 use crate::first_native_runtime::graph_execution::ReplayTo;
 
@@ -32,6 +34,38 @@ pub(super) struct RecordedPass<'a> {
     /// How to select the token of each row where the logits are, when the pass
     /// is replayed. Empty when a row's token needs its logits.
     pub(super) selecting: Vec<DeviceSelectionPlan<'a>>,
+    /// The pass the Device was given last. When it is this one, only its results
+    /// are left to read; any other is waited for first.
+    pub(super) ahead: Option<PassAhead>,
+}
+
+/// What a pass gave.
+pub(super) struct RanPass {
+    /// Whether the Device was given it before ([`RecordedPass::ahead`]).
+    pub(super) begun: bool,
+    /// It holds the logits of all rows unless each of them is settled.
+    pub(super) output: FirstNativeGraphExecutionOutput,
+    /// The selections that the Provider settled, for the first rows.
+    pub(super) selected: Vec<DeviceSelection>,
+    /// The recording that was replayed over the stores of each row, and which
+    /// ones: the pass that follows it replays the same.
+    pub(super) replayed: Option<ReplayedRows>,
+}
+
+pub(super) struct ReplayedRows {
+    pub(super) recorded: Box<RecordedDecodeStepHandle>,
+    pub(super) stores: Vec<(TensorResourceId, TensorResourceId)>,
+}
+
+impl RanPass {
+    fn unrecorded(output: FirstNativeGraphExecutionOutput) -> Self {
+        Self {
+            begun: false,
+            output,
+            selected: Vec::new(),
+            replayed: None,
+        }
+    }
 }
 
 /// How a recording serves this pass.
@@ -81,14 +115,12 @@ impl ProductionLoadedModel {
     }
 
     /// Runs a pass: per node the first time its key comes, then captured, then
-    /// replayed. Gives the selections that the Provider settled, for the first
-    /// rows, with the pass's output: it holds the logits of all rows unless
-    /// each of them is settled.
+    /// replayed.
     pub(super) fn run_recorded_pass(
         &mut self,
         pass: RecordedPass<'_>,
         events: &mut Vec<PerNodeCausalEvent>,
-    ) -> Result<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>), InferenceApiError> {
+    ) -> Result<RanPass, InferenceApiError> {
         // A replay reads nothing that would tell: it is asked at every step.
         require_ready_first_native_instance(&self.runtime, &self.instance)?;
         let stage = match &pass.key {
@@ -108,10 +140,18 @@ impl ProductionLoadedModel {
             stores,
             position,
             selecting,
+            ahead,
         } = pass;
         let (resident, kv_history, kv_stores) = match stores {
             PassStores::Rows(resident) => (resident, None, None),
             PassStores::Session(history, stores) => (BTreeMap::new(), Some(history), Some(stores)),
+        };
+        // Nothing begins before it ended, unless it is what was to begin.
+        let begun = match (&stage, &serves, ahead) {
+            (RecordingStage::Replay(recorded), Some(Serves::Stores(stores)), Some(ahead)) => {
+                ahead.is(&recorded.0, inputs.iter().map(|(_, tensor)| tensor), stores)
+            }
+            _ => false,
         };
         let replay = self.step_replay.clone();
         let recording = key
@@ -130,14 +170,24 @@ impl ProductionLoadedModel {
                         offset: *offset,
                         advance_kv_rows: true,
                     },
+                    Serves::Stores(_) if begun => ReplayTo::Begun,
                     Serves::Stores(stores) => ReplayTo::Stores(stores),
                 };
                 let replayed =
                     replay_recorded_rows(&mut self.runtime, &recorded.0, values, to, &selecting)?;
                 if let Some((_, key)) = &recording {
-                    if let Some(replayed) = replayed {
+                    if let Some((output, selected)) = replayed {
                         replay.shared_pass_replayed(key);
-                        return Ok(replayed);
+                        let replayed = match serves {
+                            Serves::Stores(stores) => Some(ReplayedRows { recorded, stores }),
+                            Serves::Offset(_) => None,
+                        };
+                        return Ok(RanPass {
+                            begun,
+                            output,
+                            selected,
+                            replayed,
+                        });
                     }
                     if !replay.shared_pass_was_replayed(key) {
                         replay.decline_shared_pass(key.clone());
@@ -200,7 +250,7 @@ impl ProductionLoadedModel {
             if let Some((recorded, output)) = captured {
                 trace_step_capture("captured", format!("pass {namespace}"));
                 replay.record_shared_pass(key.clone(), recorded);
-                return Ok((output, Vec::new()));
+                return Ok(RanPass::unrecorded(output));
             }
             // Larger stores than the ones it recorded may need more of the
             // Device than a capture can take: run per node, this pass takes
@@ -244,7 +294,7 @@ impl ProductionLoadedModel {
         if recording.is_some() || output.is_err() {
             self.release_ended_passes()?;
         }
-        output.map(|output| (output, Vec::new()))
+        output.map(RanPass::unrecorded)
     }
 
     fn release_ended_passes(&mut self) -> Result<(), InferenceApiError> {

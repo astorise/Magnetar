@@ -1,7 +1,7 @@
 //! Unit tests: the verification passes of a session, recorded and replayed.
 
 use super::shared_replay_tests::Ran::{self, *};
-use super::together_tests::{bits, prefilled, rows};
+use super::together_tests::{bits, pass_over, prefilled};
 use super::*;
 
 const PROMPT: &str = "hi";
@@ -411,8 +411,7 @@ fn passes_of_one_session_and_of_groups_are_kept_beside_each_other() {
     let mut others = prefilled(&mut verified.model, &["hi", "hey you"], 16);
     let mut together = |verified: &mut Verified| {
         let (ran, ()) = verified.ran(|it| {
-            let pass = rows(&mut others);
-            it.model.step_decode_together(pass).expect("a pass");
+            pass_over(&mut it.model, &mut others).expect("a pass");
         });
         for session in &mut others {
             let row = session.pending.as_ref().expect("a step").logits.clone();

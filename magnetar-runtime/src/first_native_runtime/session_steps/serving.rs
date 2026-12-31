@@ -1,7 +1,8 @@
 //! Serving over step sessions: a batch of served sessions on one production model.
 
+use super::pass_ahead::PassAhead;
 use super::served_drafts::ServedDrafts;
-use super::together::{NotShared, PassRow};
+use super::together::{Ahead, NotShared, PassRow};
 use super::*;
 
 /// One session served on a production model: its loop request, its prompt, and
@@ -124,10 +125,9 @@ pub(super) type EndedSession = Result<GenerationResult, InferenceApiError>;
 /// A decode step that ran with those of other sessions.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) struct SharedStep {
-    /// How long their pass took.
+    /// How long the host was at it: preparing the pass and waiting for it.
     millis: u64,
-    /// What the session's token was to be selected with on the Device.
-    selecting: Option<SamplingRequest>,
+    selected: Result<SelectedToken, InferenceApiError>,
 }
 
 /// Runs the continuous serving loop's steps on a production model through the
@@ -154,6 +154,11 @@ pub struct StepServingExecutor<'a> {
     pub(super) lone_steps: u32,
     /// The passes that ran the decode step of several sessions.
     pub(super) shared_passes: u64,
+    /// Those of them that the Device was given before their turn.
+    pub(super) passes_begun: u64,
+    /// The next pass, when the Device was given it. Nothing else of the model
+    /// runs, and nothing it reads is released, before it ended.
+    pub(super) ahead: Option<PassAhead>,
 }
 
 /// How many steps run one session at a time after a shared pass failed. A
@@ -240,6 +245,8 @@ impl<'a> StepServingExecutor<'a> {
             budgets: BTreeMap::new(),
             lone_steps: 0,
             shared_passes: 0,
+            passes_begun: 0,
+            ahead: None,
         }
     }
 
@@ -453,13 +460,19 @@ impl<'a> StepServingExecutor<'a> {
     }
 
     /// Runs the decode step of the sessions of `ids` that can share a pass,
-    /// as many at a time as the model takes. Returns those whose step ran and
-    /// now awaits its token, with their pass. The others run alone.
+    /// as many at a time as the model takes. Returns those whose step ran, with
+    /// the token it selected. The others run alone. `only` is whether this step
+    /// runs no prompt: the next one is then likely to decode the same sessions,
+    /// whose pass may begin.
     pub(super) fn decode_together(
         &mut self,
         ids: &[ServingSessionId],
+        only: bool,
     ) -> BTreeMap<ServingSessionId, SharedStep> {
         let mut ran = BTreeMap::new();
+        // Waited for on every way out, unless a pass takes it.
+        let mut running = self.ahead.take();
+        let open = self.active.len();
         if self.lone_steps > 0 {
             self.lone_steps -= 1;
             return ran;
@@ -494,27 +507,28 @@ impl<'a> StepServingExecutor<'a> {
             }
             for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
                 let started_at = std::time::Instant::now();
-                let selecting: Vec<Option<SamplingRequest>> = (pass.iter())
-                    .map(|(_, session)| {
-                        let step = &session.step;
-                        session.selector.for_device(&step.request, &step.committed)
-                    })
-                    .collect();
-                let rows = (pass.iter_mut().zip(&selecting))
-                    .map(|((_, session), selecting)| PassRow {
+                let ahead = Ahead {
+                    running: running.take(),
+                    goes_on: only && pass.len() == open,
+                };
+                let rows = (pass.iter_mut())
+                    .map(|(_, session)| PassRow {
                         session: &mut session.step,
-                        selecting: selecting.as_ref(),
+                        selector: Some(&mut session.selector),
                     })
                     .collect();
-                match self.model.step_decode_together(rows) {
-                    Ok(()) => {
+                match self.model.step_decode_together(rows, ahead) {
+                    Ok(shared) => {
                         let millis = started_at.elapsed().as_millis() as u64;
                         self.shared_passes += 1;
-                        ran.extend(
-                            (pass.iter().zip(selecting)).map(|((id, _), selecting)| {
-                                (**id, SharedStep { millis, selecting })
-                            }),
-                        );
+                        self.passes_begun += u64::from(shared.begun);
+                        self.ahead = shared.next;
+                        ran.extend((pass.iter().zip(shared.tokens)).filter_map(
+                            |((id, _), selected)| {
+                                let selected = selected?;
+                                Some((**id, SharedStep { millis, selected }))
+                            },
+                        ));
                     }
                     Err(NotShared::Unsupported(_)) => {}
                     // Each session runs its step alone, now and for a while:
@@ -529,19 +543,16 @@ impl<'a> StepServingExecutor<'a> {
         ran
     }
 
-    /// Selects and delivers the token of a step that ran with others.
-    pub(super) fn select_decoded(&mut self, id: ServingSessionId, ran: SharedStep) -> StepOutcome {
+    /// Delivers the token of a step that ran with others.
+    pub(super) fn deliver_decoded(&mut self, id: ServingSessionId, ran: SharedStep) -> StepOutcome {
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} has no open step session"));
         };
-        let started_at = std::time::Instant::now();
-        let selected = (session.step).select_pending(&mut session.selector, ran.selecting);
-        let millis = ran.millis + started_at.elapsed().as_millis() as u64;
-        session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
+        session.decode_millis = Some(session.decode_millis.unwrap_or(0) + ran.millis);
         if let Some(drafts) = &mut session.drafts {
             drafts.count_plain_step();
         }
-        match selected {
+        match ran.selected {
             Ok(selected) => self.deliver(id, selected, false),
             Err(error) => self.step_refused(id, error),
         }
@@ -628,6 +639,7 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Takes a session back to before its prompt.
     fn wait_again(&mut self, id: ServingSessionId) {
+        self.ahead = None;
         if let Some(mut session) = self.active.remove(&id) {
             self.release(&mut session.step);
             self.waiting.insert(id, session.origin);
@@ -648,6 +660,7 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Ends a session, releasing its KV, and keeps its result.
     fn end(&mut self, id: ServingSessionId, finish: Result<FinishReason, InferenceApiError>) {
+        self.ahead = None;
         self.waiting.remove(&id);
         self.budgets.remove(&id);
         let ended = match self.active.remove(&id) {
@@ -714,6 +727,7 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Cancels every session the loop did not finish, releasing its KV.
     pub fn close(&mut self) {
+        self.ahead = None;
         while let Some((_, mut session)) = self.active.pop_first() {
             self.release(&mut session.step);
         }
@@ -726,21 +740,40 @@ impl<'a> StepServingExecutor<'a> {
 impl ServingStepExecutor for StepServingExecutor<'_> {
     fn execute(&mut self, step: &ServingStep) -> BTreeMap<ServingSessionId, StepOutcome> {
         let mut outcomes = BTreeMap::new();
+        // The pass that the Device has already ends before a prompt begins.
+        let decodes_first = self.ahead.is_some();
+        if decodes_first {
+            self.decode_all(step, &mut outcomes);
+        }
         for chunk in &step.prefill {
             if let Some(outcome) = self.prefill(chunk) {
                 outcomes.insert(chunk.session, outcome);
             }
         }
-        let mut ran = self.decode_together(&step.decode);
+        if !decodes_first {
+            self.decode_all(step, &mut outcomes);
+        }
+        outcomes
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl StepServingExecutor<'_> {
+    /// Runs the decode steps of `step`.
+    fn decode_all(
+        &mut self,
+        step: &ServingStep,
+        outcomes: &mut BTreeMap<ServingSessionId, StepOutcome>,
+    ) {
+        let mut ran = self.decode_together(&step.decode, step.prefill.is_empty());
         let may_draft = step.decode.len() == 1 || self.model.sessions_per_pass().is_err();
         for id in &step.decode {
             let outcome = match ran.remove(id) {
-                Some(shared) => self.select_decoded(*id, shared),
+                Some(shared) => self.deliver_decoded(*id, shared),
                 None => self.decode(*id, may_draft),
             };
             outcomes.insert(*id, outcome);
         }
-        outcomes
     }
 }
 

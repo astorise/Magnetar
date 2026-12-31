@@ -2,7 +2,8 @@
 //! (`decode-sessions-in-one-pass`): each session is a row of the pass, at its
 //! own position over its own KV stores.
 
-use super::recorded_pass::{PassStores, RecordedPass};
+use super::pass_ahead::PassAhead;
+use super::recorded_pass::{PassStores, RanPass, RecordedPass, ReplayedRows};
 use super::*;
 use crate::AdapterSetId;
 use crate::first_native_runtime::dispatch::AttentionGeometry;
@@ -50,9 +51,30 @@ impl FirstNativeStepSession {
 /// One row of a shared pass.
 pub(super) struct PassRow<'a> {
     pub(super) session: &'a mut FirstNativeStepSession,
-    /// What the session's token may be selected with where the logits are
-    /// ([`StepSelector::for_device`]). `None` when it needs its logits.
-    pub(super) selecting: Option<&'a SamplingRequest>,
+    /// What the session selects its token with. `None` leaves it the logits of
+    /// its row.
+    pub(super) selector: Option<&'a mut StepSelector>,
+}
+
+/// What a shared pass left, beside each session's pending step.
+#[derive(Default)]
+pub(super) struct SharedPass {
+    /// The token of each row that selects one, in the order the rows were given.
+    pub(super) tokens: Vec<Option<Result<SelectedToken, InferenceApiError>>>,
+    /// The pass that follows it, when the Device was given it already.
+    pub(super) next: Option<PassAhead>,
+    /// Whether the Device was given this one before its turn.
+    pub(super) begun: bool,
+}
+
+/// Which pass the Device has, and whether it may be given another.
+#[derive(Default)]
+pub(super) struct Ahead {
+    /// The pass it was given last.
+    pub(super) running: Option<PassAhead>,
+    /// Whether the next step is one more pass of the same sessions, as far as
+    /// the caller knows: it then begins as soon as their tokens are known.
+    pub(super) goes_on: bool,
 }
 
 impl ProductionLoadedModel {
@@ -113,19 +135,22 @@ impl ProductionLoadedModel {
     }
 
     /// Runs the next decode step of `sessions` in one pass. Each session's
-    /// step then awaits its token, as after [`Self::step_decode`], with the
-    /// logits of its own row, or with the Device's selection from them. Their
-    /// KV history must be kept in place.
+    /// step then awaits its token, as after [`Self::step_decode`]: the one
+    /// selected here, or one from the logits of its own row. Their KV history
+    /// must be kept in place.
     pub(super) fn step_decode_together(
         &mut self,
-        mut pass: Vec<PassRow<'_>>,
-    ) -> Result<(), NotShared> {
+        pass: Vec<PassRow<'_>>,
+        ahead: Ahead,
+    ) -> Result<SharedPass, NotShared> {
         // A recording serves stores no larger than its own, row by row: the
         // largest first lets it serve the most groups, in whatever order they
         // come.
-        pass.sort_by_cached_key(|row| self.store_order(row.session));
-        let (mut sessions, selecting): (Vec<_>, Vec<_>) = (pass.into_iter())
-            .map(|row| (row.session, row.selecting))
+        let mut pass: Vec<_> = pass.into_iter().enumerate().collect();
+        pass.sort_by_cached_key(|(_, row)| self.store_order(row.session));
+        let (order, pass): (Vec<_>, Vec<_>) = pass.into_iter().unzip();
+        let (mut sessions, mut selectors): (Vec<_>, Vec<_>) = (pass.into_iter())
+            .map(|row| (row.session, row.selector))
             .unzip();
         let unsupported = |reason: &str| NotShared::Unsupported(reason.into());
         // What stops one session is its own step's to report.
@@ -201,30 +226,24 @@ impl ProductionLoadedModel {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let positions: Vec<f32> = sessions
-            .iter()
-            .map(|session| session.committed_rows() as f32)
+        let positions: Vec<u64> = (sessions.iter())
+            .map(|session| session.committed_rows())
             .collect();
-        let inputs = vec![
-            (
-                TOKENS_INPUT,
-                HostTensor::new([rows as u64], pad_prompt_ids(&pending_tokens, rows))
-                    .map_err(runtime_generation_failed)?,
-            ),
-            (
-                ROW_POSITIONS_INPUT,
-                HostTensor::new([rows as u64], positions).map_err(runtime_generation_failed)?,
-            ),
-        ];
+        let inputs = pass_inputs(&pending_tokens, &positions)?;
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
-        // One row that needs its logits brings those of all rows to the host.
-        let selecting: Option<Vec<_>> = (selecting.into_iter())
-            .map(|sampling| {
-                let stats = self.step_replay.device_selection_stats_handle();
-                crate::sampling::device_selection_plan_counted(sampling?, vocab, stats)
+        let samplings: Vec<Option<SamplingRequest>> = (sessions.iter().zip(&selectors))
+            .map(|(session, selector)| {
+                (selector.as_ref()?).for_device(&session.request, &session.committed)
             })
             .collect();
-        let first_rows = sessions[0].committed_rows();
+        // One row that needs its logits brings those of all rows to the host.
+        let selecting: Option<Vec<_>> = (samplings.iter())
+            .map(|sampling| {
+                let stats = self.step_replay.device_selection_stats_handle();
+                crate::sampling::device_selection_plan_counted(sampling.as_ref()?, vocab, stats)
+            })
+            .collect();
+        let first_rows = positions[0];
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: sessions[0].plans.decode.pin_set.id(),
@@ -245,11 +264,17 @@ impl ProductionLoadedModel {
                 stores: PassStores::Rows(resident_bindings),
                 position: first_rows,
                 selecting: selecting.unwrap_or_default(),
+                ahead: ahead.running,
             },
             &mut events,
         );
         self.runtime.phase_ledger_mut().end_step();
-        let ((dispatch, mut bindings, _, provider), selected) = ran?;
+        let RanPass {
+            begun,
+            output: (dispatch, mut bindings, _, provider),
+            selected,
+            replayed,
+        } = ran?;
         // The Device settled the first rows, and the host reads the others.
         let read = rows - selected.len();
         let logits = if read == 0 {
@@ -268,16 +293,43 @@ impl ProductionLoadedModel {
             stats.logit_values_read += logits.len() as u64;
         });
 
+        // A token is selected only from what a Provider computed. Both checks
+        // were made above and by the pass itself.
+        RuntimeGenerationExecutionEvidence::from_dispatch_result(&dispatch, true, true)
+            .validate()?;
         let mut selected = selected.into_iter();
+        let mut steps: Vec<(Vec<f32>, Option<DeviceSelection>)> = (0..rows)
+            .map(|row| match selected.next() {
+                Some(settled) => (Vec::new(), Some(settled)),
+                None => (logits[row * vocab..][..vocab].to_vec(), None),
+            })
+            .collect();
+        let mut tokens: Vec<Option<Result<SelectedToken, InferenceApiError>>> = (sessions.iter())
+            .zip(&mut selectors)
+            .zip(steps.iter_mut().zip(samplings))
+            .map(|((session, selector), ((logits, settled), sampling))| {
+                let (request, committed) = (&session.request, &session.committed);
+                (selector.as_mut())
+                    .map(|it| it.decide(request, committed, logits, settled.as_ref(), sampling))
+            })
+            .collect();
+        let goes_on = |token: &Option<Result<SelectedToken, _>>| {
+            let token = token.as_ref()?.as_ref().ok()?;
+            token.finish_reason.is_none().then_some(token.token_id)
+        };
+        let next = (ahead.goes_on)
+            .then(|| tokens.iter().map(goes_on).collect())
+            .flatten()
+            .and_then(|tokens: Vec<TokenId>| self.begin_next(replayed?, &tokens, &positions));
+
         for (row, (session, mut state)) in sessions.iter_mut().zip(states).enumerate() {
-            let held = session.committed_rows();
+            let held = positions[row];
             for layer in state.layer_kv.values_mut() {
                 layer.rows = Some(held + 1);
             }
             state.provider = Some(provider.clone());
             let evidence = step_evidence(
                 &dispatch,
-                // Both were checked above and by the pass itself.
                 [true, true],
                 &session.request,
                 session.committed.len(),
@@ -287,23 +339,50 @@ impl ProductionLoadedModel {
             )
             .with_context(format!("sessions_in_pass={rows}"));
             let cache = state.cache.clone();
-            // An earlier session of the pass keeps its pending step: it is
-            // committed or decoded again like any other.
-            self.execution_engine
-                .store_pending_kv_state(&session.request, state)?;
+            if let Err(error) =
+                (self.execution_engine).store_pending_kv_state(&session.request, state)
+            {
+                // Its selector may have drawn: it cannot run this step again.
+                tokens[row] = Some(Err(error));
+                continue;
+            }
             count_pinned_dispatches(session, &events);
-            let device_selection = selected.next();
-            let logits = match device_selection {
-                Some(_) => Vec::new(),
-                None => logits[row * vocab..][..vocab].to_vec(),
-            };
+            let (logits, device_selection) = std::mem::take(&mut steps[row]);
             let mut step = RuntimeModelExecutionStep::new(logits, evidence)
                 .with_kv_commit(RuntimeKvCacheCommit::DecodeAppended { cache, tokens: 1 });
             step.device_selection = device_selection;
             session.pending = Some(step);
             session.phase = FirstNativeStepPhase::DecodePending;
         }
-        Ok(())
+        let mut given: Vec<_> = order.into_iter().zip(tokens).collect();
+        given.sort_by_key(|(at, _)| *at);
+        Ok(SharedPass {
+            tokens: given.into_iter().map(|(_, token)| token).collect(),
+            next,
+            begun,
+        })
+    }
+
+    /// Gives the Device the pass that follows one of sessions at `positions`,
+    /// each with its next token of `tokens`: the same recording over the same
+    /// stores, one row further. The sessions have not committed yet, and what
+    /// they cannot commit is found out when the pass comes. `None` leaves the
+    /// pass to its turn, on a Provider that would run it here and now or that
+    /// refuses it.
+    fn begin_next(
+        &self,
+        replayed: ReplayedRows,
+        tokens: &[TokenId],
+        positions: &[u64],
+    ) -> Option<PassAhead> {
+        let recorded = &replayed.recorded.0;
+        if !self.launches_ahead || !recorded.executor.replays_in_background() {
+            return None;
+        }
+        let next: Vec<u64> = positions.iter().map(|position| position + 1).collect();
+        let inputs = pass_inputs(tokens, &next).ok()?;
+        let inputs = inputs.into_iter().map(|(_, tensor)| tensor).collect();
+        PassAhead::begin(recorded, inputs, replayed.stores)
     }
 
     /// Whose stores the steps of `session` fill.
@@ -363,4 +442,19 @@ impl ProductionLoadedModel {
         }
         Ok(stores)
     }
+}
+
+/// What a pass writes into its graph's inputs: each row's token, and where it
+/// goes in the row's history.
+fn pass_inputs(
+    tokens: &[TokenId],
+    positions: &[u64],
+) -> Result<Vec<(&'static str, HostTensor)>, InferenceApiError> {
+    let rows = tokens.len();
+    let positions = positions.iter().map(|&position| position as f32).collect();
+    let tensor = |values| HostTensor::new([rows as u64], values).map_err(runtime_generation_failed);
+    Ok(vec![
+        (TOKENS_INPUT, tensor(pad_prompt_ids(tokens, rows))?),
+        (ROW_POSITIONS_INPUT, tensor(positions)?),
+    ])
 }

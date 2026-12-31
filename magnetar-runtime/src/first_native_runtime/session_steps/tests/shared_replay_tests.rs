@@ -3,7 +3,7 @@
 
 use super::super::together::NotShared;
 use super::arrivals_tests::model_on_a_device;
-use super::together_tests::{PROMPTS, bits, prefilled, rows};
+use super::together_tests::{PROMPTS, bits, pass_over, prefilled};
 use super::*;
 
 /// What a pass did: ran per node, was captured, or was replayed.
@@ -54,10 +54,7 @@ impl Groups {
         let mut steps: Vec<_> = held.into_iter().map(|(_, session)| session).collect();
         match &mut steps[..] {
             [session] => drop(self.model.step_decode(session).expect("a lone step")),
-            _ => self
-                .model
-                .step_decode_together(rows(steps))
-                .expect("a pass"),
+            _ => pass_over(&mut self.model, steps).expect("a pass"),
         }
         let after = counts(&self.executor);
         for &member in members {
@@ -306,7 +303,7 @@ fn a_capture_that_cannot_take_its_inputs_leaves_nothing() {
             .store(it, Ordering::SeqCst)
     };
     refuse(&groups, true);
-    let failed = (groups.model).step_decode_together(rows(groups.sessions.iter_mut()));
+    let failed = pass_over(&mut groups.model, groups.sessions.iter_mut());
     assert!(matches!(failed, Err(NotShared::Failed(_))), "{failed:?}");
     assert!(!groups.left());
     refuse(&groups, false);
@@ -411,7 +408,7 @@ fn a_replayed_pass_needs_a_ready_model() {
     let gone = ModelInstanceId::new("gone").expect("an identifier");
     let instance = std::mem::replace(&mut groups.model.instance, gone);
     let replayed = groups.executor.state.lock().unwrap().replayed;
-    let refused = (groups.model).step_decode_together(rows(groups.sessions.iter_mut()));
+    let refused = pass_over(&mut groups.model, groups.sessions.iter_mut());
     assert!(refused.is_err());
     assert_eq!(groups.executor.state.lock().unwrap().replayed, replayed);
     groups.model.instance = instance;

@@ -932,6 +932,14 @@ pub trait ProviderExecutionApi: Send + Sync {
         false
     }
 
+    /// Whether [`Self::replay_step_on`] gives the replay to the Device and
+    /// returns before it ran (`launch-the-next-pass-early`). Reading what it
+    /// writes then waits for it, whether a tensor is read or a token selected.
+    /// The Runtime uses that time to do its own part of the step.
+    fn replays_in_background(&self) -> bool {
+        false
+    }
+
     /// Replays a captured pass over several sessions for other sessions, or
     /// for the same ones further on (`replay-passes-over-any-stores`): writes
     /// each host input into the resource it was captured with, then repeats

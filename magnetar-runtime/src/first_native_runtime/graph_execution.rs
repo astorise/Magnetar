@@ -3297,6 +3297,8 @@ pub(super) enum ReplayTo<'a> {
     /// For each captured store, the one in its place, each row at the position
     /// its input gives (`replay-passes-over-any-stores`).
     Stores(&'a [(TensorResourceId, TensorResourceId)]),
+    /// The Device was given this replay before: its results are left to read.
+    Begun,
 }
 
 /// [`replay_recorded_step`] for a pass whose rows each have a token to select:
@@ -3329,6 +3331,7 @@ pub(super) fn replay_recorded_rows(
     let replayed = match to {
         ReplayTo::Offset { offset, .. } => executor.replay_step(&recorded.capture, offset, inputs),
         ReplayTo::Stores(stores) => executor.replay_step_on(&recorded.capture, inputs, stores),
+        ReplayTo::Begun => Ok(()),
     };
     runtime
         .phase_ledger_mut()

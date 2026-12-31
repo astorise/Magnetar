@@ -291,7 +291,7 @@ impl ProductionLoadedModel {
             precisions: KvPrecisions::default(),
         };
         let mut events = Vec::new();
-        let ((_dispatch, mut bindings, layer_kv, provider), _) = self.run_recorded_pass(
+        let ran = self.run_recorded_pass(
             RecordedPass {
                 key,
                 graphs: &graphs,
@@ -301,9 +301,11 @@ impl ProductionLoadedModel {
                 stores: PassStores::Session(&committed.layer_kv, kv_stores),
                 position: start,
                 selecting: Vec::new(),
+                ahead: None,
             },
             &mut events,
         )?;
+        let (_dispatch, mut bindings, layer_kv, provider) = ran.output;
         count_pinned_dispatches(session, &events);
         validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, rows)?;
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;

@@ -96,7 +96,9 @@ impl StepSelector {
         self.decide(request, generated, &mut logits, None, None)
     }
 
-    fn decide(
+    /// Selects a token from `logits`, or from what the Provider settled of them
+    /// (`device_selection`) for the request `for_device` gave it.
+    pub(crate) fn decide(
         &mut self,
         request: &GenerationRequest,
         generated: &[TokenId],
