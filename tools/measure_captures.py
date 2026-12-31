@@ -1,6 +1,7 @@
 """What recording passes again costs a service: clients that ask one question after the other, and how each pass ran."""
 import json, random, statistics, subprocess, sys, threading, time, urllib.request
 binary, models, device, seconds, drafts = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
+CLIENTS = [int(count) for count in (sys.argv[6] if len(sys.argv) > 6 else "1,2,4").split(",")]
 MODEL = "qwen2.5-0.5b-instruct"
 LOG = "/tmp/measure_captures.log"
 server = subprocess.Popen([binary, "--port", "18470", "--model-dir", models, "--device", device, "--max-draft-tokens", drafts], stdout=open(LOG, "w"), stderr=subprocess.STDOUT)
@@ -27,7 +28,7 @@ try:
     post("/api/models/load", {"model": MODEL})
     client(99, time.time() + 5, [])
     _, _, at = passes(0)
-    for clients in (1, 2, 4):
+    for clients in CLIENTS:
         done, begun = [], time.time()
         threads = [threading.Thread(target=client, args=(clients * 10 + i, begun + seconds, done)) for i in range(clients)]
         [t.start() for t in threads]; [t.join() for t in threads]
