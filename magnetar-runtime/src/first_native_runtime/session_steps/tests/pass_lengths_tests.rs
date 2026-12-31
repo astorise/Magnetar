@@ -90,9 +90,10 @@ fn the_last_pass_of_a_prompt_is_as_short_as_its_rows() {
     }
 }
 
-/// With `MAGNETAR_PREFILL_REPLAY=0` no prompt is padded that runs in one pass.
+/// With `MAGNETAR_PREFILL_REPLAY=0` a prompt of one pass keeps its own length.
+/// One of several passes takes the longest pass's, its last rows too.
 #[test]
-fn a_served_prompt_is_not_padded_without_buckets() {
+fn without_buckets_only_a_prompt_of_several_passes_is_padded() {
     let mut model = loaded_model();
     model.set_prefill_replay(false);
     let kept = graphs_after_serving(&mut model, &[3, 5, 7]);
