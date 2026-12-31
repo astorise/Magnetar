@@ -46,9 +46,11 @@ A lone decode step is run node by node once, captured the second time and replay
 
 A recording holds the stores it fills and where in each it writes, and a replay moves every position by the same number of rows. So a recording serves one group: the same graph, the same pinned Kernels, the same stores, and each session as many rows ahead of the first as when it was captured. A session that joins, leaves or runs a step more than the others makes another group. The order in which the sessions come does not matter, as the pass sorts them by store.
 
-Each group has resources of its own for the inputs, the intermediates and the logits. Two groups that shared them would replace the storage the other's recording reads, and a Provider that checks it refuses to replay. This costs memory for each group, so only the last four that ran keep a recording. It goes with the stores it fills: with the request when they are the request's, and with the set when they are the pool's, so later requests in the same sets replay it.
+Each group has resources of its own for the inputs, the intermediates and the logits. Two groups that shared them would replace the storage the other's recording reads, and a Provider that checks it refuses to replay. This costs memory for each group, so only the last four that ran keep a recording, and fewer when they hold more than 1 GiB together, or what `MAGNETAR_PREFILL_REPLAY_BYTES` says: the bound of recorded prompts, counted apart. A recording goes with the stores it fills: with the request when they are the request's, and with the set when they are the pool's, so later requests in the same sets replay it.
 
 A group whose capture failed runs its passes node by node and does not try again.
+
+A pass that fails or panics half way leaves its sessions as they were. A capture it had begun is discarded even on a panic: the Provider would otherwise record whatever runs next. What the pass had allocated goes with the next pass that runs node by node, or with its requests.
 
 ## Alternatives not taken
 

@@ -14,7 +14,7 @@ A length is shared when requests of different lengths run its graph: a prompt bu
 
 Each class evicts its own least recently used graph: 32 shared lengths, 8 exact ones. One bound of 32 for all would be simpler, and a run of long unusual prompts through `generate` would still evict the shared graphs.
 
-By default there are 22 shared lengths: 10 buckets, 2 chunks, 3 multiples of 32 between 128 and 256, and 7 passes of 2 to 8 rows. An operator who configures more than 32 gets the least recently used ones evicted, as before.
+By default a service meets 21 shared lengths: 10 buckets, the 4 multiples of 32 from 160 to 256, and 7 passes of 2 to 8 rows. The generation loop adds its chunk of 2,048. An operator who configures more than 32 gets the least recently used ones evicted, as before. The bounds are numbers of graphs, not bytes.
 
 ### D2. A served prompt takes the length of its longest pass
 
@@ -22,7 +22,7 @@ By default there are 22 shared lengths: 10 buckets, 2 chunks, 3 multiples of 32 
 
 - its bucket, when one holds it;
 - the longest pass, when the prompt runs in several;
-- otherwise the next multiple of 32, at most the longest pass.
+- otherwise the next multiple of 32, at most the longest pass. Without buckets, it is the prompt's own length: `MAGNETAR_PREFILL_REPLAY=0` turns off every padding that a prompt of one pass can do without.
 
 The session is then prepared against the same pair that runs its passes. The engine asks the same function at each step, so the plan and the graph agree.
 
@@ -35,6 +35,10 @@ A prompt padded to a bucket also takes pooled KV stores, and its pass is recorde
 ### D4. The last pass is as short as its rows
 
 The span prefill fixed one length for all the passes of a prompt, and padded the last one to it. Now each pass takes the shortest shared length that holds it. The stores already leave room for the longest pass, and the session's prefill plan follows the graph, under the kernels the session is pinned to.
+
+Without buckets, the last pass keeps the longest length, as before this change. It cannot do without padding: at its exact length it would need a graph of its own.
+
+The padding of a last pass may take positions past the model's context. No row of the prompt reads what those rows compute, and the stores have room for them.
 
 The generation loop keeps one graph for every pass, as `chunked-prefill` requires.
 
@@ -60,5 +64,5 @@ On a 4-core CPU the rate stays the same with 2 clients (29.5, then 29.3 tokens p
 
 ## Risks
 
-- The first request of each length still waits for its graph. A service that has just started meets up to 22 of them.
+- The first request of each length still waits for its graph. A service that has just started meets up to 21 of them.
 - A pass of another length may select another kernel on a GPU, whose rows differ within the tolerance the Provider is qualified for. That is so for buckets already.

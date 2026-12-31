@@ -196,6 +196,7 @@ impl ProductionLoadedModel {
             && output.is_ok()
         {
             replay.shared_pass_warmed(key.clone());
+            self.execution_engine.bound_shared_passes(&self.runtime);
         }
         // This pass failed, or its capture did, or it may have taken the place
         // of an older one.

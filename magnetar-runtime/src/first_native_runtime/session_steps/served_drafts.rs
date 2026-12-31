@@ -94,7 +94,11 @@ impl ServedDrafts {
         selector: &mut StepSelector,
     ) -> Result<Option<SelectedToken>, InferenceApiError> {
         if !std::mem::replace(&mut self.asked, true) {
-            self.refusal = model.speculation_refusal(step)?;
+            self.refusal = match model.speculation_refusal(step) {
+                // The loop refuses the request. This one has begun its answer.
+                Err(InferenceApiError::Unsupported { reason }) => Some(target_only(reason)),
+                asked => asked?,
+            };
         }
         if self.refusal.is_some() {
             return Ok(None);
@@ -114,12 +118,7 @@ impl ServedDrafts {
             // Nothing was selected or committed: the answer goes on without
             // drafts, unless the model closed the session.
             Err(error) if step.phase() == FirstNativeStepPhase::Committed => {
-                self.refusal = Some(GenerationDiagnostic {
-                    kind: GenerationDiagnosticKind::SpeculationUnsupported,
-                    message: format!(
-                        "a verification pass failed: {error}; generation continued target-only"
-                    ),
-                });
+                self.refusal = Some(target_only(format!("a verification pass failed: {error}")));
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -145,5 +144,13 @@ impl ServedDrafts {
             .observe_step(drafts.len(), accepted)
             .map_err(control_failed)?;
         Ok(self.ahead.pop_front())
+    }
+}
+
+/// What the result says of a session that stopped drafting for `reason`.
+fn target_only(reason: String) -> GenerationDiagnostic {
+    GenerationDiagnostic {
+        kind: GenerationDiagnosticKind::SpeculationUnsupported,
+        message: format!("{reason}; generation continued target-only"),
     }
 }

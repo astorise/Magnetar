@@ -28,7 +28,7 @@ A row that ends the answer is the last one selected. The tokens before it are gi
 
 ### D4. A session never pays for a guess with its answer
 
-- A model that cannot verify guesses answers without them and says so (`SpeculationUnsupported`), as for a request run on its own. A recurrent model refuses the request, as there.
-- A pass that fails before anything is selected costs the session its guesses. It goes on with ordinary steps, and its result says why.
+- A model that cannot verify guesses answers without them and says so (`SpeculationUnsupported`), as for a request run on its own. So does a recurrent model. A request run on its own is refused there, but its model is only known to be recurrent once its prompt ran, and by then a served session has begun its answer.
+- A pass that fails costs the session its guesses. It goes on with ordinary steps, and its result says why. That is the run of the pass alone: nothing is selected or committed yet. Selecting a token or committing it can fail too, and ends the session, as it ends one that does not guess.
 - A Kernel revoked while tokens wait refuses them under the revocation policy, as it refuses a token between its step and its commit.
 - A session cancelled with tokens ahead returns those it gave. The others are neither returned nor counted.

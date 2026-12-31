@@ -23,7 +23,7 @@ The last pass of a long prompt has a cost of the same kind: two rows left over r
 ## Impact
 
 - `magnetar-runtime`: the graph cache, the served sessions and the step API's spans. Nothing changes in the public API.
-- Memory: a graph pair of `Qwen2.5-0.5B-Instruct` (24 layers) takes 3 MiB of host memory. A service keeps about 22 instead of 8, so 45 MiB more. It grows with the number of layers.
+- Memory: a graph pair of `Qwen2.5-0.5B-Instruct` (24 layers) takes 3 MiB of host memory. By default a service meets 14 lengths of prompts, a pair each, and 7 of passes over several rows, a single graph each: about 50 MiB, where the eight pairs kept before took 24. The bounds allow 40 pairs, 120 MiB. It grows with the number of layers.
 
 ## Dependencies
 
