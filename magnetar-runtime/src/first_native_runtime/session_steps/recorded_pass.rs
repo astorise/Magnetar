@@ -44,7 +44,7 @@ enum Serves {
 impl RecordedPass<'_> {
     /// How `recorded` serves this pass, if it does: over the same stores, from
     /// its position on; over the stores of other rows, when none is larger
-    /// than the one it was captured with.
+    /// than the one it was captured with. One graph has one width.
     fn served_by(&self, recorded: &RecordedDecodeStep) -> Option<Serves> {
         let PassStores::Rows(stores) = &self.stores else {
             return (self.position.checked_sub(recorded.position)).map(Serves::Offset);
@@ -52,10 +52,7 @@ impl RecordedPass<'_> {
         (recorded.resident.iter())
             .map(|(edge, (captured, room))| {
                 let (store, shape) = stores.get(edge)?;
-                let fits = shape.len() == room.len()
-                    && shape.first() <= room.first()
-                    && shape.get(1..) == room.get(1..);
-                fits.then(|| (captured.clone(), store.clone()))
+                (shape.first() <= room.first()).then(|| (captured.clone(), store.clone()))
             })
             .collect::<Option<_>>()
             .map(Serves::Stores)

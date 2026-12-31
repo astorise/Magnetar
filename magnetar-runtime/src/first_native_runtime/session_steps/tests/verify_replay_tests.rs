@@ -169,6 +169,17 @@ fn a_replayed_pass_needs_a_ready_model() {
     assert_eq!(verified.verify(2, 1), Replayed);
 }
 
+/// They fill the same stores each time, which any Provider that captures
+/// steps replays them over.
+#[test]
+fn passes_replay_on_a_provider_that_keeps_to_the_captured_stores() {
+    let mut verified = Verified::of(MAX_NEW);
+    let only = &verified.executor.captured_stores_only;
+    only.store(true, Ordering::Relaxed);
+    let ran = [0, 1, 2].map(|accepted| verified.verify(2, accepted));
+    assert_eq!(ran, [PerNode, Captured, Replayed]);
+}
+
 /// Ordinary steps between the passes keep their own recording.
 #[test]
 fn passes_and_ordinary_steps_each_replay_their_own_recording() {

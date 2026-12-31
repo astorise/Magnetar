@@ -150,9 +150,20 @@ fn a_replay_refuses_stores_its_launches_do_not_fit() {
 #[test]
 fn a_replay_needs_a_pass_whose_stores_are_only_the_rows() {
     let start = at(&[0.0, 0.0]);
-    let mut reads = captured();
-    reads.capture(&invocation("concat", &[("ka0", &[8, 16])], "copy"));
-    assert!(reads.replay_on(&start, &[], held).is_err());
+    let other = instead("a", "c");
+    for (read, written, replaced, own) in [
+        ("ka0", "copy", false, false),
+        ("kc0", "copy", false, true),
+        ("k", "ka0", false, false),
+        ("k", "kc0", false, true),
+        ("k", "copy", true, true),
+    ] {
+        let mut pass = captured();
+        pass.capture(&invocation("concat", &[(read, &[8, 16])], written));
+        let taken = |stores: &[_]| pass.replay_on(&start, stores, held).is_ok();
+        assert_eq!(taken(&other), replaced, "{read} to {written}");
+        assert_eq!(taken(&[]), own, "{read} to {written}");
+    }
     let mut two = captured();
     two.capture(&invocation(
         "rope-by-row",
