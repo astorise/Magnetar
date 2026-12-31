@@ -50,6 +50,8 @@ Each group has resources of its own for the inputs, the intermediates and the lo
 
 A group whose capture failed runs its passes node by node and does not try again.
 
+`replay-passes-over-any-stores` replaces this rule: one recording serves every group of as many sessions whose stores fit it.
+
 ## Alternatives not taken
 
 - **A batch dimension in every tensor.** It is what a graph made for batching has. Every Component and every Kernel of every Provider would change.

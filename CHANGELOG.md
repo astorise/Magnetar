@@ -19,6 +19,11 @@
 - `ProductionLoadedModel::sessions_per_decode_pass` gives the number of
   sessions that one decode pass serves on a loaded model, or the reason why
   each of them decodes alone.
+- `ProviderExecutionApi::replays_on_other_stores` and `replay_step_on` let a
+  Provider replay a captured pass of several sessions over the KV stores of
+  others. Both have a default, so no implementation breaks: without them, such
+  a pass runs node by node. `operator_semantics::CapturedRowStores` checks the
+  stores of such a replay for every Provider.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
