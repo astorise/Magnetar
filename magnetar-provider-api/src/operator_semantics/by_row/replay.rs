@@ -23,13 +23,14 @@ pub struct CapturedRowStores {
     others: BTreeSet<TensorResourceId>,
 }
 
-/// A replay whose stores were checked.
+/// Where a replay puts the rows of a captured pass: checked, and good for as
+/// long as the Provider holds the same tensors.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RowReplay {
-    /// Each row's position, and how many rows its stores hold.
-    pub positions: Vec<u64>,
+pub struct PlacedRowStores {
     /// Each captured store, with the one in its place and its shape.
     pub stores: BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
+    /// How many rows the smallest store of each row holds.
+    rooms: Vec<u64>,
 }
 
 impl CapturedRowStores {
@@ -69,15 +70,22 @@ impl CapturedRowStores {
         inputs: &[(TensorResourceId, HostTensor)],
         stores: &[(TensorResourceId, TensorResourceId)],
         held: impl Fn(&TensorResourceId) -> Option<Vec<u64>>,
-    ) -> Result<RowReplay, String> {
+    ) -> Result<PlacedRowStores, String> {
+        let placed = self.place(stores, held)?;
+        self.positions(&placed, inputs)?;
+        Ok(placed)
+    }
+
+    /// The part of [`Self::replay_on`] that only a change of the stores can
+    /// undo: a Provider may keep its answer, and check the positions alone.
+    pub fn place(
+        &self,
+        stores: &[(TensorResourceId, TensorResourceId)],
+        held: impl Fn(&TensorResourceId) -> Option<Vec<u64>>,
+    ) -> Result<PlacedRowStores, String> {
         if self.stores.is_empty() || self.positions.len() != 1 {
             return Err("the captured step is no pass over one row of each session".into());
         }
-        let mut given = inputs.iter().filter(|(id, _)| self.positions.contains(id));
-        let (Some((_, positions)), None) = (given.next(), given.next()) else {
-            return Err("a replay gives the rows' positions once".into());
-        };
-        let positions = row_positions(positions, self.rows).map_err(|error| error.to_string())?;
         let mut on: BTreeMap<_, _> = (self.stores.keys()).map(|id| (id, id)).collect();
         for (captured, store) in stores {
             let Some(in_place) = on.get_mut(captured) else {
@@ -86,7 +94,10 @@ impl CapturedRowStores {
             *in_place = store;
         }
         let mut filled = BTreeSet::new();
-        let mut checked = BTreeMap::new();
+        let mut placed = PlacedRowStores {
+            stores: BTreeMap::new(),
+            rooms: vec![u64::MAX; self.rows as usize],
+        };
         for (captured, store) in on {
             let (row, shape) = &self.stores[captured];
             if self.others.contains(captured) || self.others.contains(store) {
@@ -103,18 +114,32 @@ impl CapturedRowStores {
                     "'{store}' holds {now:?}, which does not fit the captured {shape:?}"
                 ));
             }
-            if positions[*row] >= now[0] {
+            placed.rooms[*row] = placed.rooms[*row].min(now[0]);
+            (placed.stores).insert(captured.clone(), (store.clone(), now));
+        }
+        Ok(placed)
+    }
+
+    /// Each row's position, given once in `inputs`: every store in `placed`
+    /// has room for its row there.
+    pub fn positions(
+        &self,
+        placed: &PlacedRowStores,
+        inputs: &[(TensorResourceId, HostTensor)],
+    ) -> Result<Vec<u64>, String> {
+        let mut given = inputs.iter().filter(|(id, _)| self.positions.contains(id));
+        let (Some((_, positions)), None) = (given.next(), given.next()) else {
+            return Err("a replay gives the rows' positions once".into());
+        };
+        let positions = row_positions(positions, self.rows).map_err(|error| error.to_string())?;
+        for (row, (&position, &room)) in positions.iter().zip(&placed.rooms).enumerate() {
+            if position >= room {
                 return Err(format!(
-                    "'{store}' has no room for a row at {}",
-                    positions[*row]
+                    "the stores of row {row} have no room for a row at {position}"
                 ));
             }
-            checked.insert(captured.clone(), (store.clone(), now));
         }
-        Ok(RowReplay {
-            positions,
-            stores: checked,
-        })
+        Ok(positions)
     }
 
     /// The row whose stores `store` is one of, if it was captured.
