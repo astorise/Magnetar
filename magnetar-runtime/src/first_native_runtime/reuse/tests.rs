@@ -159,8 +159,10 @@ fn generate_with(
         .expect("generation succeeds")
 }
 
-/// Drafts after one repeated token: the fixture's short answers repeat no
-/// longer run.
+/// Drafts after one repeated token, where a request drafts after three by
+/// default: the fixture's short answers repeat no longer run, and these tests
+/// are about passes with drafts. The default source has a test of its own,
+/// `the_default_source_gives_the_loops_tokens`.
 fn speculative(k: usize) -> SpeculationSettings {
     SpeculationSettings {
         enabled: true,
@@ -1556,6 +1558,41 @@ fn eos_stop_returns_the_loops_tokens_on_every_route_with_either_output_policy() 
         };
         assert_eq!(returned, loop_tokens[..kept], "{output:?}");
         assert_eq!(finish, FinishReason::EosToken, "{output:?}");
+    }
+}
+
+/// A pass may check the end of the answer among its guesses, and right guesses
+/// after it: the answer stops there all the same.
+#[test]
+fn an_end_of_sequence_among_right_guesses_ends_the_answer() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, 6);
+    for (output, kept) in [(EosOutputPolicy::Exclude, 2), (EosOutputPolicy::Include, 3)] {
+        let mut checked = Vec::new();
+        let run = model
+            .generate_tokens_by_steps(
+                &tokens,
+                &GenerationParameters::greedy(),
+                6,
+                None,
+                &speculative(4),
+                EosStop {
+                    ids: &expected[2..3],
+                    output,
+                },
+                &mut |history, most| {
+                    let next = &expected[history.len() - tokens.len()..];
+                    checked.push(next[..most.min(next.len())].to_vec());
+                    checked.last().cloned().unwrap_or_default()
+                },
+                &mut |_| false,
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .expect("speculative generation runs");
+        assert_eq!(checked, [expected[1..5].to_vec()], "one pass checks it");
+        assert_eq!(run.tokens, expected[..kept], "{output:?}");
+        assert_eq!(run.finish_reason, FinishReason::EosToken, "{output:?}");
     }
 }
 

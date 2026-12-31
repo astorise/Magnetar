@@ -1014,8 +1014,9 @@ impl ComponentGraphCache {
 
     /// The rows of the graph that runs a pass of `rows` prompt rows, of a
     /// prompt whose passes have at most `longest`: the shortest length that
-    /// requests share and that holds them. Without buckets no prompt is
-    /// padded to a shared length, and every pass has `longest` rows.
+    /// requests share and that holds them. Without buckets the only shared
+    /// length is `longest`. Only a prompt that may be padded runs in passes:
+    /// tensor parallelism and a history given as inputs refuse them.
     pub(crate) fn pass_length(&self, rows: u64, longest: u64) -> u64 {
         let buckets = self.prefill_buckets.lock().unwrap();
         if buckets.is_empty() {

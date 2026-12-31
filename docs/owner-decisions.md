@@ -387,6 +387,15 @@ without new evidence. Still not ratified by the owner.
 **Ratified by the owner on 2026-12-29**, as written above and without new evidence. The two
 reasons to reopen it stand.
 
+**I9 In a shared pass, one unsettled row brings all rows to the host (2026-12-31).** Taken by
+the engineering assistant under the delegation at the top of this file; the owner has not
+ratified it separately, and it is reversible like the others. I7 lets a drawn step that its
+candidates do not settle read its own row. When several sessions share a pass, their logits are
+one tensor and a Provider reads a tensor whole: the settled steps of that pass have their rows
+read too. Each session still gets the token it gets alone. What it costs is time: the pass is as
+slow as before its rows were selected on the Device. The share of such passes is not measured.
+A read of one row by the Provider would remove it.
+
 ## J. Packed GGUF weights on CUDA (2026-12-25)
 
 **J1 `f32` activations by default for packed weights on CUDA (2026-12-25).** Taken by the tech
