@@ -31,9 +31,9 @@ tokens guessed and accepted.
 
 ## What is guaranteed
 
-The tokens are those of the same request without speculation, for greedy
-selection and for sampling with the same seed. Penalties, token lists, `top_k`,
-`top_p`, `min_p` and processors apply as usual.
+The tokens are those of the same request without speculation when the host
+selects them, for greedy selection and for sampling with the same seed.
+Penalties, token lists, `top_k`, `top_p`, `min_p` and processors apply as usual.
 
 The Runtime selects each token from the model's own output, with the request's
 own random stream, and keeps a guess only when it is the token selected. The
@@ -43,9 +43,13 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
-This was checked on the Reference CPU, with tokens selected by the host and by a
-test Device, and on the optimized CPU Provider with the requests below. No GPU
-has been compared yet.
+A request that speculates always has its tokens selected by the host. Without
+speculation, a Provider may select them on its Device: both then apply the same
+rules, but this was compared only with a test Provider that selects on the
+Reference CPU, never on a real Device.
+
+The guarantee was checked on the Reference CPU, and on the optimized CPU Provider
+with the requests below. No GPU has been compared yet.
 
 ## What it gains
 
@@ -66,8 +70,9 @@ after the first one: median and range of 5 runs. Sampling is at temperature 0.7,
 Every run gave exactly the tokens of the run without speculation: 90 runs, for
 the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
 The requests and the timing are the test `real_checkpoint_speculation` of
-`integration-tests/production-loading`, and the figures are those of
-[run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763).
+`integration-tests/production-loading`. The figures are those of the job
+[sampled requests speculate](https://github.com/astorise/Magnetar/actions/runs/52841951763/job/163577581357),
+which builds commit `58bbd24b` of this repository.
 
 - **Text copied from the prompt gains.** Of 137 tokens guessed for the class, 108
   were right.
