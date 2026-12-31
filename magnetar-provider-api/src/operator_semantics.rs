@@ -34,7 +34,9 @@ mod sigmoid_routing;
 mod token_selected_attention;
 mod token_shift;
 pub use add_scalar::{add_scalar, add_scalar_value};
-pub use by_row::{AttentionByRow, CapturedRowStores, ROW_POSITION_LIMIT, RowReplay, row_positions};
+pub use by_row::{
+    AttentionByRow, CapturedRowStores, PlacedRowStores, ROW_POSITION_LIMIT, row_positions,
+};
 pub use differential_attention::{
     DifferentialAttention, differential_attention, differential_attention_from_attributes,
 };

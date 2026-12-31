@@ -103,7 +103,12 @@ fn a_replay_takes_other_stores_at_any_position() {
     let captured = captured();
     let both = [instead("a", "c"), instead("b", "d")].concat();
     let replay = captured.replay_on(&at(&[0.0, 4.0]), &both, held).unwrap();
-    assert_eq!(replay.positions, [0, 4]);
+    let positions = |rows: &[f32]| captured.positions(&replay, &at(rows));
+    assert_eq!(positions(&[0.0, 4.0]), Ok(vec![0, 4]));
+    // The stores stay in place for the next replays, up to their own ends.
+    assert_eq!(positions(&[5.0, 3.0]), Ok(vec![5, 3]));
+    assert!(positions(&[6.0, 3.0]).unwrap_err().contains("row 0"));
+    assert!(positions(&[5.0, 5.0]).unwrap_err().contains("row 1"));
     assert_eq!(replay.stores[&id("ka1")], (id("kc1"), vec![6, 16]));
     assert_eq!(replay.stores[&id("vb0")], (id("vd0"), vec![5, 16]));
     // The ones in no pair are the captured ones, and rows may trade theirs.
@@ -141,6 +146,13 @@ fn a_replay_refuses_stores_its_launches_do_not_fit() {
     refused(&at(&[0.5, 0.0]), &[], "not a row position");
     refused(&[], &[], "once");
     refused(&[start.clone(), start.clone()].concat(), &[], "once");
+    // A row has the room of its smallest store.
+    let short = |store: &TensorResourceId| {
+        let room = held(store)?;
+        Some(vec![room[0] - u64::from(store == &id("va1")), room[1]])
+    };
+    assert!(captured.replay_on(&at(&[6.0, 0.0]), &[], short).is_ok());
+    assert!(captured.replay_on(&at(&[7.0, 0.0]), &[], short).is_err());
     let narrow = |store: &TensorResourceId| held(store).map(|room| vec![room[0], 8]);
     assert!(captured.replay_on(&start, &[], narrow).is_err());
 }

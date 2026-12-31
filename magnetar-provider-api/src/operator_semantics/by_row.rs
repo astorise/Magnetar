@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 mod replay;
 
-pub use replay::{CapturedRowStores, RowReplay};
+pub use replay::{CapturedRowStores, PlacedRowStores};
 
 use crate::{
     operator::{
