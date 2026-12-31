@@ -38,6 +38,9 @@ mod lifecycle;
 mod offload;
 mod prefill;
 mod prefix;
+mod recorded_pass;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod served_drafts;
 mod serving;
 mod state_transfer;
 mod together;
@@ -131,8 +134,11 @@ struct VerifyPass {
 struct StagedPrefill {
     /// Prompt rows staged so far, `0..rows`.
     rows: u64,
-    /// The pass length: every span runs the graph of this many rows.
+    /// The longest a pass of this prompt may be, and what its stores leave
+    /// room for.
     span_len: u64,
+    /// The rows of the graph the prefill plan was prepared for.
+    graph_length: u64,
     /// The in-place stores every span of this prompt writes.
     kv_stores: KvStoreSpec,
 }
@@ -198,14 +204,8 @@ impl FirstNativeStepSession {
         selector: &mut StepSelector,
         for_device: Option<SamplingRequest>,
     ) -> Result<SelectedToken, InferenceApiError> {
-        let step = self
-            .pending
-            .as_mut()
-            .ok_or_else(|| InferenceApiError::GenerationFailed {
-                reason: "no step awaits its token".into(),
-            })?;
-        step.evidence.clone().validate()?;
-        selector.select(&self.request, &self.committed, step, for_device)
+        let (request, committed) = (&self.request, &self.committed);
+        select_step(&mut self.pending, request, committed, selector, for_device)
     }
 
     /// For a session that runs no further step, closed or only lending its
@@ -219,8 +219,9 @@ impl FirstNativeStepSession {
         self.request.input_token_ids.len() as u64
     }
 
-    /// Fixes the pass length of a span prefill before its first span. Spans
-    /// may then be any length up to it; shorter ones are padded to it.
+    /// Fixes the longest pass of a span prefill before its first span. Spans
+    /// may then be any length up to it; one is padded to the shortest length
+    /// that requests share and that holds it.
     pub fn set_span_length(&mut self, span_length: u64) -> Result<(), InferenceApiError> {
         require_phase(self, &[FirstNativeStepPhase::Open], "set span length")?;
         if span_length == 0 {
@@ -231,6 +232,24 @@ impl FirstNativeStepSession {
         self.span_length = Some(span_length);
         Ok(())
     }
+}
+
+/// Selects the token of the pending step `pending`, which ran after
+/// `committed`, under the parameters of `request`.
+fn select_step(
+    pending: &mut Option<RuntimeModelExecutionStep>,
+    request: &GenerationRequest,
+    committed: &[TokenId],
+    selector: &mut StepSelector,
+    for_device: Option<SamplingRequest>,
+) -> Result<SelectedToken, InferenceApiError> {
+    let step = pending
+        .as_mut()
+        .ok_or_else(|| InferenceApiError::GenerationFailed {
+            reason: "no step awaits its token".into(),
+        })?;
+    step.evidence.clone().validate()?;
+    selector.select(request, committed, step, for_device)
 }
 
 /// The host-side greedy choice over one logits row: the lowest index that

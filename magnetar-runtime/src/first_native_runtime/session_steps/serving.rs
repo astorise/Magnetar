@@ -1,5 +1,6 @@
 //! Serving over step sessions: a batch of served sessions on one production model.
 
+use super::served_drafts::ServedDrafts;
 use super::together::NotShared;
 use super::*;
 
@@ -157,11 +158,40 @@ struct ServingStepSession {
     origin: WaitingSession,
     step: FirstNativeStepSession,
     selector: StepSelector,
+    /// The drafts of a request that speculates.
+    drafts: Option<ServedDrafts>,
     /// The tokens of the session's output.
     generated: Vec<TokenId>,
     /// The time its own steps took, without those of other sessions.
     prefill_millis: Option<u64>,
     decode_millis: Option<u64>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl ServingStepSession {
+    fn has_tokens_ahead(&self) -> bool {
+        self.drafts.as_ref().is_some_and(ServedDrafts::has_ahead)
+    }
+
+    /// Runs the next pass of the session: over its drafts if it `may_draft`
+    /// and has some, else a decode step. Returns the token to deliver, and
+    /// whether it is committed already.
+    fn run_step(
+        &mut self,
+        model: &mut ProductionLoadedModel,
+        may_draft: bool,
+    ) -> Result<(SelectedToken, bool), InferenceApiError> {
+        if let Some(drafts) = &mut self.drafts {
+            if may_draft
+                && let Some(selected) = drafts.verify(model, &mut self.step, &mut self.selector)?
+            {
+                return Ok((selected, true));
+            }
+            drafts.count_plain_step();
+        }
+        let selected = model.step_select(&mut self.step, &mut self.selector)?;
+        Ok((selected, false))
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -287,7 +317,8 @@ impl<'a> StepServingExecutor<'a> {
     fn begin(
         &mut self,
         origin: &WaitingSession,
-    ) -> Result<(FirstNativeStepSession, StepSelector), InferenceApiError> {
+    ) -> Result<(FirstNativeStepSession, StepSelector, Option<ServedDrafts>), InferenceApiError>
+    {
         let spec = &origin.spec;
         let key = origin.key.as_deref();
         let mut step = self.model.begin_request_session(
@@ -304,6 +335,7 @@ impl<'a> StepServingExecutor<'a> {
             step.set_span_length(self.span_length)?;
             let policy = self.model.sampling_policy.clone();
             let selector = StepSelector::new(step.generation_request(), policy)?;
+            let drafts = ServedDrafts::for_request(&spec.parameters, &spec.prompt)?;
             if let (Some(key), Some(boundary)) = (key, origin.boundary) {
                 if self
                     .model
@@ -316,10 +348,10 @@ impl<'a> StepServingExecutor<'a> {
                     self.prefill_prefix_rows(&mut step, boundary)?;
                 }
             }
-            Ok(selector)
+            Ok((selector, drafts))
         })();
         match configured {
-            Ok(selector) => Ok((step, selector)),
+            Ok((selector, drafts)) => Ok((step, selector, drafts)),
             Err(error) => {
                 let _ = self.model.step_cancel(&mut step);
                 Err(error)
@@ -350,13 +382,14 @@ impl<'a> StepServingExecutor<'a> {
         let id = chunk.session;
         if let Some(origin) = self.waiting.remove(&id) {
             match self.begin(&origin) {
-                Ok((step, selector)) => {
+                Ok((step, selector, drafts)) => {
                     self.active.insert(
                         id,
                         ServingStepSession {
                             origin,
                             step,
                             selector,
+                            drafts,
                             generated: Vec::new(),
                             prefill_millis: None,
                             decode_millis: None,
@@ -407,7 +440,7 @@ impl<'a> StepServingExecutor<'a> {
         };
         let millis = started_at.elapsed().as_millis() as u64;
         session.prefill_millis = Some(session.prefill_millis.unwrap_or(0) + millis);
-        Ok(selected?.map(|selected| self.deliver(id, selected)))
+        Ok(selected?.map(|selected| self.deliver(id, selected, false)))
     }
 
     /// Runs the decode step of the sessions of `ids` that can share a pass,
@@ -422,13 +455,17 @@ impl<'a> StepServingExecutor<'a> {
             self.lone_steps -= 1;
             return ran;
         }
-        let Some(most) = self.model.sessions_per_pass() else {
+        let Ok(most) = self.model.sessions_per_pass() else {
             return ran;
         };
         let mut left: Vec<ServingSessionId> = ids
             .iter()
             .copied()
-            .filter(|id| self.active.contains_key(id) && !self.budget_expired(*id))
+            .filter(|id| {
+                // One with tokens ahead has no step to run.
+                (self.active.get(id)).is_some_and(|session| !session.has_tokens_ahead())
+                    && !self.budget_expired(*id)
+            })
             .collect();
         while let Some(first) = left.first().map(|id| &self.active[id].step) {
             let (group, others): (Vec<_>, Vec<_>) = left[1..]
@@ -475,13 +512,31 @@ impl<'a> StepServingExecutor<'a> {
         let selected = session.step.select_pending(&mut session.selector, None);
         let millis = millis + started_at.elapsed().as_millis() as u64;
         session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
+        if let Some(drafts) = &mut session.drafts {
+            drafts.count_plain_step();
+        }
         match selected {
-            Ok(selected) => self.deliver(id, selected),
+            Ok(selected) => self.deliver(id, selected, false),
             Err(error) => self.step_refused(id, error),
         }
     }
 
-    pub(super) fn decode(&mut self, id: ServingSessionId) -> StepOutcome {
+    /// Whether session `id`, whose step runs by itself, may verify drafts: no
+    /// other session decodes, or the model shares no pass between them. Its
+    /// graph and its histories may refuse one that its Provider could run.
+    fn may_draft(&self, id: ServingSessionId, step: &ServingStep) -> bool {
+        let drafts = self
+            .active
+            .get(&id)
+            .and_then(|session| session.drafts.as_ref());
+        drafts.is_some_and(ServedDrafts::may_verify)
+            && (step.decode.len() == 1 || self.model.sessions_per_decode_pass().is_err())
+    }
+
+    /// Gives the next token of a session that decodes by itself in this step.
+    /// `may_draft` is whether it may verify drafts: a pass over several of its
+    /// own tokens would keep it out of one shared with other sessions.
+    pub(super) fn decode(&mut self, id: ServingSessionId, may_draft: bool) -> StepOutcome {
         // The loop checks its budget before each step. The tokens delivered
         // before stand; the loop records the cancellation.
         if self.active.contains_key(&id) && self.budget_expired(id) {
@@ -491,26 +546,38 @@ impl<'a> StepServingExecutor<'a> {
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} has no open step session"));
         };
+        if let Some(selected) = session.drafts.as_mut().and_then(ServedDrafts::next_ahead) {
+            return self.deliver(id, selected, true);
+        }
         let started_at = std::time::Instant::now();
-        let selected = self
-            .model
-            .step_select(&mut session.step, &mut session.selector);
+        let selected = session.run_step(self.model, may_draft);
         let millis = started_at.elapsed().as_millis() as u64;
         session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
         match selected {
-            Ok(selected) => self.deliver(id, selected),
+            Ok((selected, committed)) => self.deliver(id, selected, committed),
             Err(error) => self.step_refused(id, error),
         }
     }
 
-    /// Adds the selected token to the session's output and commits it, or ends
-    /// the session where the generation loop ends: its output then carries the
-    /// last token (a stop sequence's tokens are all kept), unless the EOS
-    /// output policy withholds an EOS token.
-    fn deliver(&mut self, id: ServingSessionId, selected: SelectedToken) -> StepOutcome {
+    /// Adds the selected token to the session's output and commits it, unless
+    /// the pass that verified it did, or ends the session where the generation
+    /// loop ends: its output then carries the last token (a stop sequence's
+    /// tokens are all kept), unless the EOS output policy withholds an EOS
+    /// token.
+    fn deliver(
+        &mut self,
+        id: ServingSessionId,
+        selected: SelectedToken,
+        committed: bool,
+    ) -> StepOutcome {
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
         };
+        // A revocation since its pass refuses a verified token, the last one of
+        // an answer too: its own step would have been refused.
+        if committed && let Err(error) = self.model.refuse_revoked(&mut session.step) {
+            return self.step_refused(id, error);
+        }
         let token = selected.token_id;
         let eos = &session.step.generation_request().stop_conditions.eos;
         let withheld = eos.output.withholds(selected.finish_reason);
@@ -525,13 +592,11 @@ impl<'a> StepServingExecutor<'a> {
                 StepOutcome::StopAfter(token)
             };
         }
-        match self.model.step_commit(&mut session.step, token) {
-            Ok(()) => StepOutcome::Token(token),
-            Err(error) => {
-                session.generated.pop();
-                self.step_refused(id, error)
-            }
+        if !committed && let Err(error) = self.model.step_commit(&mut session.step, token) {
+            session.generated.pop();
+            return self.step_refused(id, error);
         }
+        StepOutcome::Token(token)
     }
 
     /// The outcome of a prefill that did not run. For lack of memory beside
@@ -591,11 +656,14 @@ impl<'a> StepServingExecutor<'a> {
     /// What the generation loop returns for the session's request.
     fn result_of(&self, session: ServingStepSession, reason: FinishReason) -> GenerationResult {
         let text = self.model.decoded_text(&session.generated);
-        let output = with_step_times(
+        let mut output = with_step_times(
             GenerationOutput::new(session.step.generation_request(), session.generated, reason),
             session.prefill_millis,
             session.decode_millis,
         );
+        if let Some(drafts) = session.drafts {
+            drafts.report(&mut output);
+        }
         GenerationResult::new(output)
             .with_session(Some(session.step.session_id().clone()))
             .with_decoded_text(text)
@@ -612,6 +680,11 @@ impl<'a> StepServingExecutor<'a> {
     /// Takes the result of a session that ended.
     pub(super) fn take_ended(&mut self, id: ServingSessionId) -> Option<EndedSession> {
         self.ended.remove(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_tokens_ahead(&self, id: ServingSessionId) -> bool {
+        (self.active.get(&id)).is_some_and(ServingStepSession::has_tokens_ahead)
     }
 
     #[cfg(test)]
@@ -648,7 +721,7 @@ impl ServingStepExecutor for StepServingExecutor<'_> {
         for id in &step.decode {
             let outcome = match ran.get(id) {
                 Some(millis) => self.select_decoded(*id, *millis),
-                None => self.decode(*id),
+                None => self.decode(*id, self.may_draft(*id, step)),
             };
             outcomes.insert(*id, outcome);
         }
@@ -700,8 +773,9 @@ fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), ServingError> 
 /// The setting of `parameters` that a served session does not carry, if any.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn unserved_setting(parameters: &GenerationParameters) -> Option<&'static str> {
-    if parameters.speculation.enabled {
-        return Some("serving does not run speculative decoding");
+    // Refused by `generate` too.
+    if parameters.speculation.enabled && parameters.kv_precisions.is_some() {
+        return Some("a request-level KV precision is not supported with speculation");
     }
     if parameters.adapter_set.is_some() {
         return Some("serving sessions do not carry an adapter set");

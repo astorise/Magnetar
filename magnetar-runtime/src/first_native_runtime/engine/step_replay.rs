@@ -32,6 +32,8 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     /// Decode steps recorded for pooled store sets, which outlive their
     /// requests (`reuse-decode-captures-across-requests`).
     pub(in crate::first_native_runtime) pooled_decodes: Mutex<PooledDecodeRecordings>,
+    /// Decode passes of several sessions (`decode-sessions-in-one-pass`).
+    pub(super) shared_passes: Mutex<SharedPasses>,
     /// Decode programs (`compile-decode-programs-at-load`), by KV state key.
     pub(in crate::first_native_runtime) program_enabled: std::sync::atomic::AtomicBool,
     pub(in crate::first_native_runtime) programs:
@@ -105,14 +107,18 @@ pub(in crate::first_native_runtime) fn pooled_decode_namespace(
     set: u64,
     graph: &ExecutionGraphSemanticFingerprint,
 ) -> String {
-    // FNV-1a: a short, stable name for the graph.
-    let digest = graph
-        .as_str()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-    format!("{}{digest:016x}", pooled_decode_set_prefix(set))
+    format!(
+        "{}{:016x}",
+        pooled_decode_set_prefix(set),
+        stable_digest(graph.as_str())
+    )
+}
+
+/// FNV-1a: a short, stable name for what `text` describes.
+pub(super) fn stable_digest(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// What every decode namespace of pooled store set `set` starts with.
@@ -168,6 +174,7 @@ impl Default for StepReplayState {
                     .unwrap_or(super::super::prefill_buckets::DEFAULT_PREFILL_INTERMEDIATE_BYTES),
             ),
             pooled_decodes: Mutex::default(),
+            shared_passes: Mutex::default(),
             program_enabled: std::sync::atomic::AtomicBool::new(
                 std::env::var("MAGNETAR_DECODE_PROGRAM").as_deref() != Ok("0"),
             ),
@@ -197,6 +204,9 @@ impl Drop for StepReplayState {
             for step in decodes.recorded.values() {
                 step.executor.release_step_capture(&step.capture);
             }
+        }
+        if let Ok(passes) = self.shared_passes.get_mut() {
+            passes.forget(|_| true);
         }
     }
 }
@@ -483,6 +493,7 @@ impl StepReplay {
     /// recordings: the set's stores and decode namespaces are about to be
     /// released.
     pub(in crate::first_native_runtime) fn release_pooled_decode_set(&self, set: u64) {
+        self.release_shared_passes_of(&StoreHolder::Set(set));
         let released: Vec<RecordedDecodeStep> = match self.0.pooled_decodes.lock() {
             Ok(mut decodes) => {
                 decodes.warmed.retain(|key| key.1 != set);
@@ -642,6 +653,9 @@ impl StepReplay {
             decodes.warmed.clear();
             decodes.declined.clear();
         }
+        if let Ok(mut passes) = self.0.shared_passes.lock() {
+            passes.forget(|_| true);
+        }
         if let Ok(mut declined) = self.0.declined.lock() {
             declined.clear();
         }
@@ -679,6 +693,9 @@ impl StepReplay {
             decodes.declined.retain(|key| !dropped(&key.2));
             drop_recordings(&mut decodes.recorded, &dropped, &mut released);
         }
+        if let Ok(mut passes) = self.0.shared_passes.lock() {
+            passes.forget(|key| dropped(&key.pin_set));
+        }
         if let Ok(mut programs) = self.0.programs.lock() {
             programs.retain(|_, slot| !slot.pin_set().is_some_and(|set| dropped(&set)));
         }
@@ -687,9 +704,10 @@ impl StepReplay {
         }
     }
 
-    /// Forgets what a request recorded, releasing its capture. Its namespace
-    /// stays warm: a later step may capture again.
+    /// Forgets what a request recorded, releasing its capture and those of its
+    /// groups. Its namespace stays warm: a later step may capture again.
     pub(in crate::first_native_runtime) fn release(&self, key: &str) {
+        self.release_shared_passes_of(&StoreHolder::Request(key.to_string()));
         if let Ok(mut programs) = self.0.programs.lock() {
             programs.remove(key);
         }
