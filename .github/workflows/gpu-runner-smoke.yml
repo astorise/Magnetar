@@ -101,7 +101,7 @@ jobs:
             git -C "providers/$1" checkout -q "$3"
           }
           fetch cpu Magnetar-provider-CPU 2806970b99f60650098452d3be76f6744cde2d0c
-          fetch cuda Magnetar-provider-CUDA a704367c7633cb03848000581361d51fb40bafa3
+          fetch cuda Magnetar-provider-CUDA 4970b4ed51cb02e15094859dbb6b898d54099e76
       - name: The CUDA Provider's tests on real hardware
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -115,7 +115,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for version in alone:5b307ec58f6a84ed8b82444563d5421e3905edf1 together:8f0d1a1fa6597426aa4d59d8102e3f72dc8a5d82; do
+          for version in host:8f0d1a1fa6597426aa4d59d8102e3f72dc8a5d82 masked:2364006b78de0b943d58baa68d676c54e81c2d7a; do
             git checkout -q "${version#*:}"
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
             cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
@@ -128,9 +128,9 @@ jobs:
           MAGNETAR_MAX_ACTIVE_SESSIONS: "8"
         run: |
           set -eu
-          for version in alone together together alone alone together; do
+          for version in host masked masked host host masked; do
             echo "=== $version"
-            python3 -I tools/measure_captures.py "$RUNNER_TEMP/servers/$version" "$RUNNER_TEMP/server-models" cuda 25 0 1,2,4,8
+            python3 -I tools/measure_captures.py "$RUNNER_TEMP/servers/$version" "$RUNNER_TEMP/server-models" cuda 25 0 1+0,4+0,1+3,8+0
           done
       - name: Remove what this job put in the runner's volume
         if: always()
