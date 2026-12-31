@@ -62,6 +62,11 @@ impl ServedDrafts {
         !self.ahead.is_empty()
     }
 
+    /// Whether nothing has made the session give up its drafts.
+    pub(super) fn may_verify(&self) -> bool {
+        self.refusal.is_none()
+    }
+
     /// Counts a step that ran without drafts.
     pub(super) fn count_plain_step(&mut self) {
         self.stats.steps += 1;

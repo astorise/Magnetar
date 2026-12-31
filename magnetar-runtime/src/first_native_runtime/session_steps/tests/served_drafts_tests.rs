@@ -432,3 +432,29 @@ fn a_recurrent_model_answers_without_drafts() {
         diagnostic.message
     );
 }
+
+/// A Provider with the Kernels of a shared pass does not make a model share
+/// one: its graph or its histories may refuse it. Each of its sessions then
+/// goes to its drafts, and says why it verifies none.
+#[test]
+fn sessions_whose_shared_pass_is_refused_say_why_they_verify_no_drafts() {
+    let recurrent = loaded_model_over(hybrid_canonical_fixture(2));
+    let quantized = kv_precision_model(KvStorePrecision::Bf16, false);
+    for mut model in [recurrent, quantized] {
+        assert!(model.sessions_per_pass().is_ok(), "the Kernels are there");
+        // The second one never decodes alone.
+        let requests = [request("hi", 8), request("hey", 3), request("abc", 8)];
+        let expected = requests
+            .each_ref()
+            .map(|request| alone(&mut model, request.clone()).tokens());
+        let (answers, shared) = serve(&mut model, &requests.map(speculative));
+        assert_eq!(shared, 0);
+        for (answer, expected) in answers.iter().zip(&expected) {
+            let output = &answer.output;
+            assert_eq!(&output.generated_token_ids, expected);
+            assert_eq!(output.usage.speculation, None);
+            let kinds: Vec<_> = output.diagnostics.iter().map(|said| said.kind).collect();
+            assert_eq!(kinds, [GenerationDiagnosticKind::SpeculationUnsupported]);
+        }
+    }
+}
