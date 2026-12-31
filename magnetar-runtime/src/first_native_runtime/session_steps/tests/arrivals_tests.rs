@@ -1177,7 +1177,7 @@ fn what_a_full_pass_recorded_outlives_its_sessions() {
     };
     let mut captured = Vec::new();
     for _ in 0..4 {
-        let mut serving = model.serve(policy.clone()).expect("a valid policy");
+        let mut serving = model.serve(policy).expect("a valid policy");
         for _ in 0..most {
             (serving.submit(request("abcdefgh", 8), None, QosProfile::Interactive))
                 .expect("submitted");

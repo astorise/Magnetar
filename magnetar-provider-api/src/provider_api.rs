@@ -1017,6 +1017,53 @@ pub trait ProviderExecutionApi: Send + Sync {
         let _ = (logits, row, request);
         None
     }
+
+    /// The selections of several rows of `logits`, asked for together
+    /// (`select-tokens-in-one-ask`): for each `(row, request)`, in order, what
+    /// [`Self::select_greedy_column`] or [`Self::select_sampling_candidates`]
+    /// answers. The first row they answer `None` for ends the list, which may
+    /// therefore be shorter than `rows`.
+    ///
+    /// The default asks for them one after the other. A Provider whose Device
+    /// is far from the host can find them all in one go.
+    fn select_rows(
+        &self,
+        logits: &TensorResourceId,
+        rows: &[(u64, RowSelectionRequest<'_>)],
+    ) -> Vec<RowSelection> {
+        rows.iter()
+            .map_while(|&(row, request)| match request {
+                RowSelectionRequest::Greedy {
+                    excluded,
+                    temperature,
+                } => self
+                    .select_greedy_column(logits, row, excluded, temperature)
+                    .map(RowSelection::Column),
+                RowSelectionRequest::Candidates(request) => self
+                    .select_sampling_candidates(logits, row, request)
+                    .map(RowSelection::Candidates),
+            })
+            .collect()
+    }
+}
+
+/// What [`ProviderExecutionApi::select_rows`] is asked for in one row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowSelectionRequest<'a> {
+    /// The column of [`ProviderExecutionApi::select_greedy_column`].
+    Greedy {
+        excluded: &'a [std::ops::Range<u64>],
+        temperature: f32,
+    },
+    /// Those of [`ProviderExecutionApi::select_sampling_candidates`].
+    Candidates(&'a SamplingCandidateRequest),
+}
+
+/// The answer to a [`RowSelectionRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowSelection {
+    Column(u64),
+    Candidates(SamplingCandidates),
 }
 
 /// Which columns [`ProviderExecutionApi::select_sampling_candidates`]

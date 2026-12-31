@@ -22,7 +22,7 @@ mod device;
 pub use device::DeviceSelectionStats;
 pub(crate) use device::{
     DeviceSelection, DeviceSelectionPlan, SharedDeviceSelectionStats,
-    device_selection_plan_counted, device_selection_result,
+    device_selection_plan_counted, device_selection_result, select_rows_on_device,
 };
 // Only tests still build a plan without the model's counters.
 #[cfg(test)]

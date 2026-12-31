@@ -3381,10 +3381,8 @@ pub(super) fn replay_recorded_rows(
     }
     PASS_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
     let materialize_clock = runtime.phase_ledger().clock();
-    let selected: Vec<DeviceSelection> = span("ask", || {
-        (selecting.iter())
-            .map_while(|(row, plan)| plan.select(&*executor, &recorded.logits.0, *row))
-            .collect()
+    let selected = span("ask", || {
+        select_rows_on_device(selecting, &*executor, &recorded.logits.0)
     });
     let bindings = if !selecting.is_empty() && selected.len() == selecting.len() {
         BTreeMap::new()

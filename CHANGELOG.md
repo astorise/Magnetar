@@ -24,6 +24,15 @@
   others. Both have a default, so no implementation breaks: without them, such
   a pass runs node by node. `operator_semantics::CapturedRowStores` checks the
   stores of such a replay for every Provider.
+- `ProviderExecutionApi::replays_in_background` tells that a Provider's replays
+  run behind the caller. The next pass of served sessions then begins before
+  the tokens of the last one are committed and reported. It has a default, so no
+  implementation breaks. `ProductionLoadedModel::set_launch_ahead` and
+  `MAGNETAR_LAUNCH_AHEAD=0` turn it off.
+- `ProviderExecutionApi::select_rows` asks a Provider for the tokens, or the
+  sampling candidates, of several rows of the logits together. It has a default
+  that asks for them one after the other, so no implementation breaks. The rows
+  of a shared pass are selected this way.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource

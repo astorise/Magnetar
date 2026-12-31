@@ -28,7 +28,9 @@ pub(super) const FIRST_NATIVE_SOURCE: &str = concat!(
 use crate::planning::*;
 
 use crate::{CapabilityVersion, Device};
-use magnetar_provider_api::provider_api::{SamplingCandidateRequest, SamplingCandidates};
+use magnetar_provider_api::provider_api::{
+    RowSelection, RowSelectionRequest, SamplingCandidateRequest, SamplingCandidates,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6940,6 +6942,8 @@ pub(super) struct ReplayingExecutor {
     /// Selects over the rows before this one only.
     pub(super) selects_below_row: AtomicU64,
     pub(super) greedy_selections: AtomicU64,
+    /// Calls of `select_rows`.
+    pub(super) selection_asks: AtomicU64,
     /// How many times the host read what the latest replay wrote.
     pub(super) replayed_reads: AtomicU64,
     /// Selects sampling candidates too (`select_sampling_candidates`).
@@ -7071,6 +7075,7 @@ impl ReplayingExecutor {
             select_greedy: AtomicBool::new(false),
             selects_below_row: AtomicU64::new(u64::MAX),
             greedy_selections: AtomicU64::new(0),
+            selection_asks: AtomicU64::new(0),
             replayed_reads: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
@@ -7693,6 +7698,28 @@ impl ProviderExecutionApi for ReplayingExecutor {
         }
         self.greedy_selections.fetch_add(1, Ordering::SeqCst);
         best.map(|(_, column)| column)
+    }
+    /// Counts the calls and answers each row in turn, up to the first without
+    /// an answer.
+    fn select_rows(
+        &self,
+        logits: &TensorResourceId,
+        rows: &[(u64, RowSelectionRequest<'_>)],
+    ) -> Vec<RowSelection> {
+        self.selection_asks.fetch_add(1, Ordering::SeqCst);
+        (rows.iter())
+            .map_while(|&(row, request)| match request {
+                RowSelectionRequest::Greedy {
+                    excluded,
+                    temperature,
+                } => self
+                    .select_greedy_column(logits, row, excluded, temperature)
+                    .map(RowSelection::Column),
+                RowSelectionRequest::Candidates(request) => self
+                    .select_sampling_candidates(logits, row, request)
+                    .map(RowSelection::Candidates),
+            })
+            .collect()
     }
     /// The candidates over the stored logits row, as a Device Provider would
     /// select them.

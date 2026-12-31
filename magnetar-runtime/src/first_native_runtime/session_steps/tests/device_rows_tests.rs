@@ -71,6 +71,8 @@ fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
     assert!(stats.settled_candidate_selections >= 8, "{stats:?}");
     assert_every_row_is_accounted_for(&stats);
     assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), 0);
+    // One ask for all rows of a pass.
+    assert_eq!(executor.selection_asks.load(Ordering::SeqCst), replayed);
     // Prefills, first passes and captures read their rows, and nothing else.
     assert_eq!(
         stats.selection_attempts,
@@ -108,14 +110,14 @@ fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
     };
     let (none, stats) = settled(0);
     assert_eq!(none, 0);
-    let asked_once_a_pass = stats.selection_attempts;
+    // The Device is asked about all rows of a pass at once.
+    let asked = stats.selection_attempts;
     let (first, stats) = settled(1);
-    // A pass that ends at row 1 was asked about rows 0 and 1.
     assert!(first >= 4, "{first} rows");
-    assert!(stats.selection_attempts > asked_once_a_pass);
+    assert_eq!(stats.selection_attempts, asked);
     let (all, stats) = settled(3);
     assert!(all > 2 * first, "{all} rows, {first} with one a pass");
-    assert_eq!(stats.selection_attempts, all);
+    assert_eq!((stats.selection_attempts, all), (asked, asked));
 }
 
 /// A session that needs its whole row brings all of them to the host: the
