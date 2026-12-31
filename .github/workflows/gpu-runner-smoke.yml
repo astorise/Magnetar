@@ -1,7 +1,7 @@
 name: GPU Runner Smoke Test
 
-# Measurement branch, not for merge: speculation, and passes of several
-# sessions, over the kernels for a few rows.
+# Measurement branch, not for merge: prompts of 17 rows and more on smaller
+# Tensor Core blocks.
 
 on:
   workflow_dispatch:
@@ -101,7 +101,7 @@ jobs:
             git -C "providers/$1" checkout -q "$3"
           }
           fetch cpu Magnetar-provider-CPU 2806970b99f60650098452d3be76f6744cde2d0c
-          fetch cuda Magnetar-provider-CUDA 2cb531cf68ba593d4aa867dda80e0af8469f9544
+          fetch cuda Magnetar-provider-CUDA de259bbc407cbdfecf27c4d498e87197a46232c5
       - name: The CUDA Provider's tests on real hardware
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -115,7 +115,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for version in before:5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c after:e75fc64080aac27297d88df0bb9ee61914e914a3; do
+          for version in before:e75fc64080aac27297d88df0bb9ee61914e914a3 after:77238338ffce1768ded903f6bcec5582a83de5fc; do
             git checkout -q "${version#*:}"
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
             cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
