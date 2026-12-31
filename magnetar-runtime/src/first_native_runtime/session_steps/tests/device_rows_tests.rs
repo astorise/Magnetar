@@ -71,6 +71,8 @@ fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
     assert!(stats.settled_candidate_selections >= 8, "{stats:?}");
     assert_every_row_is_accounted_for(&stats);
     assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), 0);
+    // One ask for all rows of a pass.
+    assert_eq!(executor.selection_asks.load(Ordering::SeqCst), replayed);
     // Prefills, first passes and captures read their rows, and nothing else.
     assert_eq!(
         stats.selection_attempts,
