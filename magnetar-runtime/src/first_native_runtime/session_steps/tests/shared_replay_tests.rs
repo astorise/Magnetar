@@ -386,6 +386,21 @@ fn a_released_recording_is_made_again() {
     assert!(!groups.model.release_free_kv_sets(), "nothing is left");
 }
 
+/// Sessions that all have stores of their own take none from the pool, which
+/// then knows no Provider: the recording's memory is given back all the same.
+#[test]
+fn a_recording_over_own_stores_is_released() {
+    let mut groups = Groups::of(&[]);
+    let own = ["abcdefgh", "hi there"].map(|prompt| groups.add_with_own_stores(prompt, 8));
+    let ran = [own; 3].map(|it| groups.step(&it));
+    assert_eq!(ran, [PerNode, Captured, Replayed]);
+    assert!(groups.left());
+    assert!(groups.model.release_free_kv_sets());
+    assert_eq!((groups.recordings(), groups.captures()), (0, 0));
+    assert!(!groups.left());
+    assert_eq!(groups.step(&own), PerNode, "the sessions go on");
+}
+
 /// A model that is no longer there refuses the pass, though it is recorded.
 #[test]
 fn a_replayed_pass_needs_a_ready_model() {

@@ -77,13 +77,18 @@ enum PassStage {
     Declined,
 }
 
-/// The latest passes, the one that last changed or was replayed at the back.
 #[derive(Default)]
-pub(in crate::first_native_runtime) struct SharedPasses(VecDeque<(SharedPassKey, PassStage)>);
+pub(in crate::first_native_runtime) struct SharedPasses {
+    /// The latest passes, the one that last changed or was replayed at the back.
+    held: VecDeque<(SharedPassKey, PassStage)>,
+    /// The Provider that holds what they left. The pool knows none when every
+    /// session has stores of its own.
+    provider: Option<ProviderBinding>,
+}
 
 impl SharedPasses {
     pub(super) fn stage(&self, key: &SharedPassKey) -> RecordingStage {
-        match self.0.iter().find(|(held, _)| held == key) {
+        match self.held.iter().find(|(held, _)| held == key) {
             None => RecordingStage::Warm,
             Some((_, PassStage::Warmed)) => RecordingStage::Capture,
             Some((_, PassStage::Declined)) => RecordingStage::Declined,
@@ -100,17 +105,17 @@ impl SharedPasses {
         } else {
             HELD_LONE
         };
-        let oldest = (self.0.iter().map(|(held, _)| held))
+        let oldest = (self.held.iter().map(|(held, _)| held))
             .filter(|held| **held != key && of_a_kind(held))
             .nth_back(held_of_a_kind - 1)
             .cloned();
         self.forget(|held| *held == key || Some(held) == oldest.as_ref());
-        self.0.push_back((key, stage));
+        self.held.push_back((key, stage));
     }
 
     /// Forgets the passes that `ended` names, and releases their captures.
     pub(super) fn forget(&mut self, ended: impl Fn(&SharedPassKey) -> bool) {
-        self.0.retain(|(key, stage)| {
+        self.held.retain(|(key, stage)| {
             let keep = !ended(key);
             if !keep && let PassStage::Recorded { step, .. } = stage {
                 step.executor.release_step_capture(&step.capture);
@@ -140,8 +145,24 @@ impl StepReplay {
             .map_or(RecordingStage::Declined, |passes| passes.stage(key))
     }
 
-    pub(in crate::first_native_runtime) fn shared_pass_warmed(&self, key: SharedPassKey) {
-        self.with_shared_passes(|passes| passes.put(key, PassStage::Warmed));
+    /// The pass of `key`, the first of its sequence, left its resources in
+    /// `provider`.
+    pub(in crate::first_native_runtime) fn shared_pass_warmed(
+        &self,
+        key: SharedPassKey,
+        provider: &ProviderBinding,
+    ) {
+        self.with_shared_passes(|passes| {
+            passes.provider = Some(provider.clone());
+            passes.put(key, PassStage::Warmed);
+        });
+    }
+
+    /// The Provider that holds what the passes left, once one ran.
+    pub(in crate::first_native_runtime) fn shared_passes_provider(
+        &self,
+    ) -> Option<ProviderBinding> {
+        self.with_shared_passes(|passes| passes.provider.clone())
     }
 
     pub(in crate::first_native_runtime) fn record_shared_pass(
@@ -159,16 +180,16 @@ impl StepReplay {
     /// The Provider replayed the recording of `key`.
     pub(in crate::first_native_runtime) fn shared_pass_replayed(&self, key: &SharedPassKey) {
         self.with_shared_passes(|passes| {
-            let Some(at) = passes.0.iter().position(|(held, _)| held == key) else {
+            let Some(at) = passes.held.iter().position(|(held, _)| held == key) else {
                 return;
             };
-            if let PassStage::Recorded { replayed, .. } = &mut passes.0[at].1 {
+            if let PassStage::Recorded { replayed, .. } = &mut passes.held[at].1 {
                 *replayed = true;
             }
-            if at + 1 < passes.0.len()
-                && let Some(latest) = passes.0.remove(at)
+            if at + 1 < passes.held.len()
+                && let Some(latest) = passes.held.remove(at)
             {
-                passes.0.push_back(latest);
+                passes.held.push_back(latest);
             }
         });
     }
@@ -180,7 +201,7 @@ impl StepReplay {
         key: &SharedPassKey,
     ) -> bool {
         self.with_shared_passes(|passes| {
-            (passes.0.iter()).any(|(held, stage)| {
+            (passes.held.iter()).any(|(held, stage)| {
                 held == key && matches!(stage, PassStage::Recorded { replayed: true, .. })
             })
         })
@@ -200,7 +221,7 @@ impl StepReplay {
     /// tried again by the ones left: what it lacked may be there now.
     pub(in crate::first_native_runtime) fn release_shared_passes_of(&self, holder: &StoreHolder) {
         self.with_shared_passes(|passes| {
-            let declined: Vec<SharedPassKey> = (passes.0.iter())
+            let declined: Vec<SharedPassKey> = (passes.held.iter())
                 .filter(|(_, stage)| matches!(stage, PassStage::Declined))
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -223,7 +244,7 @@ impl StepReplay {
         self.with_shared_passes(|passes| {
             let recorded =
                 |(_, stage): &&(_, PassStage)| matches!(stage, PassStage::Recorded { .. });
-            passes.0.iter().filter(recorded).count()
+            passes.held.iter().filter(recorded).count()
         })
     }
 }
@@ -237,7 +258,7 @@ impl E2eRuntimeModelExecutionEngine {
         provider: &Arc<dyn ProviderExecutionApi>,
     ) -> bool {
         let held: BTreeSet<String> = self.step_replay.with_shared_passes(|passes| {
-            (passes.0.iter())
+            (passes.held.iter())
                 .filter(|(_, stage)| !matches!(stage, PassStage::Declined))
                 .map(|(key, _)| key.namespace())
                 .collect()

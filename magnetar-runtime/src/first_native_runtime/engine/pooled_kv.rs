@@ -60,7 +60,7 @@ impl E2eRuntimeModelExecutionEngine {
         let freed = self.kv_pool.drain_free();
         self.release_pooled_kv_sets(runtime, &freed);
         self.step_replay.release_passes_of_several_sessions();
-        let provider = (self.kv_pool.provider())
+        let provider = (self.step_replay.shared_passes_provider())
             .and_then(|binding| resolve_kernel_execution_provider(runtime, &binding).ok());
         let left = provider.is_some_and(|it| self.release_ended_shared_passes(runtime, &it));
         left || !freed.is_empty()

@@ -237,7 +237,7 @@ impl ProductionLoadedModel {
         if let Some((_, key)) = namespace
             && output.is_ok()
         {
-            replay.shared_pass_warmed(key.clone());
+            replay.shared_pass_warmed(key.clone(), &self.provider_binding);
         }
         // This pass failed, or its capture did, or it may have taken the place
         // of an older one.
