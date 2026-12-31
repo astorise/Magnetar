@@ -14,10 +14,13 @@ mod arrivals_tests;
 mod held_pins_tests;
 mod offload_tests;
 mod revocation_tests;
+mod served_drafts_tests;
 mod serving_tests;
 mod shared_graph_tests;
+mod shared_replay_tests;
 mod steps_tests;
 mod together_tests;
+mod verify_replay_tests;
 mod verify_tests;
 
 /// The production model the step API is compared against, loaded through
@@ -255,7 +258,8 @@ fn speculative_tokens(
     let mut selector = RequestSelector::new(&step, SamplingPolicy::default()).expect("selector");
     let session =
         SpeculativeSession::new(tokens, settings, max_new, Vec::new()).expect("speculation starts");
-    let drafter = NgramDraftSource::new(3).expect("n-gram source");
+    // One token: the fixture's short answers repeat no longer run.
+    let drafter = NgramDraftSource::new(1).expect("n-gram source");
     let output = {
         let mut target = ProductionVerifyTarget::new(&mut *model, &mut step, &mut selector);
         session

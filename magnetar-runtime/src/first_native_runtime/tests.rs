@@ -1366,6 +1366,57 @@ pub(super) fn production_shaped_canonical_fixture()
     production_shaped_fixture(e2e_fixture_config())
 }
 
+/// The canonical fixture with `layer_count` layers, the first a gated-delta
+/// linear-attention one, which keeps a convolution and a delta-rule state and
+/// no K/V, and synthetic weights for that geometry.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn hybrid_canonical_fixture(
+    layer_count: u64,
+) -> (E2eFixture, ProductionIntegrationPayloadSource) {
+    let mut config = crate::e2e_fixture_config();
+    config.architecture.layer_count = layer_count;
+    config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: (0..layer_count).map(|layer| layer == 0).collect(),
+        key_heads: 1,
+        value_heads: 2,
+        key_head_dim: 4,
+        value_head_dim: 4,
+        conv_kernel: 3,
+    });
+    config.attention_output_gate = true;
+    config.norm_weight_offset = Some(1.0);
+    config.tied_embeddings = false;
+    let architecture = architecture_config_from_first_native_model_config(&config);
+
+    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
+    let template = fixture.manifest.tensors[0].clone();
+    fixture.manifest.tensors.clear();
+    payload.bytes_by_name.clear();
+    let mut offset = 0;
+    for (name, shape) in weight_shapes_for_architecture_config(&architecture) {
+        let count = shape.iter().product::<u64>();
+        let norm = name.contains("norm");
+        let bytes: Vec<u8> = (0..count)
+            .flat_map(|index| {
+                let step = ((index * 7 + name.len() as u64) % 13) as f32 - 6.0;
+                let value = if norm { 0.01 * step } else { 0.05 * step };
+                value.to_le_bytes()
+            })
+            .collect();
+        let mut tensor = template.clone();
+        tensor.name = name.clone();
+        tensor.shape = shape;
+        tensor.offset_bytes = Some(offset);
+        tensor.size_bytes = Some(bytes.len() as u64);
+        offset += bytes.len() as u64;
+        fixture.manifest.tensors.push(tensor);
+        payload.bytes_by_name.insert(name, bytes);
+    }
+    fixture.manifest.architecture_config = Some(architecture);
+    fixture.config = config;
+    (fixture, payload)
+}
+
 /// [`production_shaped_canonical_fixture`] for `config` (an untied
 /// `lm_head`).
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -6869,6 +6920,8 @@ pub(super) struct ReplayingExecutor {
     /// Fails the Kernel submission this many submissions from now (1 is the
     /// next one); 0 fails none.
     pub(super) fail_submission_in: AtomicU64,
+    /// Has that submission panic instead.
+    pub(super) panic_instead: AtomicBool,
     pub(super) invalidate_next_replay: AtomicBool,
     /// Refuses to replay a capture once the storage of a resource it read or
     /// wrote was replaced, as the CUDA Provider does.
@@ -6880,6 +6933,8 @@ pub(super) struct ReplayingExecutor {
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
     pub(super) capture_attempts: AtomicU64,
+    /// Refuses every value the host writes.
+    pub(super) refuse_host_values: AtomicBool,
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
     pub(super) greedy_selections: AtomicU64,
@@ -6967,11 +7022,13 @@ impl ReplayingExecutor {
             state: Mutex::new(ReplayingState::default()),
             fail_capture: AtomicBool::new(false),
             fail_submission_in: AtomicU64::new(0),
+            panic_instead: AtomicBool::new(false),
             invalidate_next_replay: AtomicBool::new(false),
             follow_storage: AtomicBool::new(false),
             one_session_a_step: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
+            refuse_host_values: AtomicBool::new(false),
             select_greedy: AtomicBool::new(false),
             greedy_selections: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
@@ -7092,6 +7149,10 @@ impl ProviderExecutionApi for ReplayingExecutor {
             self.fail_submission_in
                 .store(countdown - 1, Ordering::SeqCst);
             if countdown == 1 {
+                assert!(
+                    !self.panic_instead.load(Ordering::SeqCst),
+                    "a test asked this submission to panic"
+                );
                 return Err(Self::failure("a test asked this submission to fail"));
             }
         }
@@ -7327,6 +7388,10 @@ impl ProviderExecutionApi for ReplayingExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<(), TensorValueAdmissionError> {
+        if self.refuse_host_values.load(Ordering::SeqCst) {
+            let refused = Self::failure("a test asked to refuse the host's values");
+            return Err(TensorValueAdmissionError::Provider(refused));
+        }
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
             self.replace_storage(&resource_id);

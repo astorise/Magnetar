@@ -38,6 +38,9 @@ mod lifecycle;
 mod offload;
 mod prefill;
 mod prefix;
+mod recorded_pass;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod served_drafts;
 mod serving;
 mod state_transfer;
 mod together;
@@ -198,14 +201,8 @@ impl FirstNativeStepSession {
         selector: &mut StepSelector,
         for_device: Option<SamplingRequest>,
     ) -> Result<SelectedToken, InferenceApiError> {
-        let step = self
-            .pending
-            .as_mut()
-            .ok_or_else(|| InferenceApiError::GenerationFailed {
-                reason: "no step awaits its token".into(),
-            })?;
-        step.evidence.clone().validate()?;
-        selector.select(&self.request, &self.committed, step, for_device)
+        let (request, committed) = (&self.request, &self.committed);
+        select_step(&mut self.pending, request, committed, selector, for_device)
     }
 
     /// For a session that runs no further step, closed or only lending its
@@ -231,6 +228,24 @@ impl FirstNativeStepSession {
         self.span_length = Some(span_length);
         Ok(())
     }
+}
+
+/// Selects the token of the pending step `pending`, which ran after
+/// `committed`, under the parameters of `request`.
+fn select_step(
+    pending: &mut Option<RuntimeModelExecutionStep>,
+    request: &GenerationRequest,
+    committed: &[TokenId],
+    selector: &mut StepSelector,
+    for_device: Option<SamplingRequest>,
+) -> Result<SelectedToken, InferenceApiError> {
+    let step = pending
+        .as_mut()
+        .ok_or_else(|| InferenceApiError::GenerationFailed {
+            reason: "no step awaits its token".into(),
+        })?;
+    step.evidence.clone().validate()?;
+    selector.select(request, committed, step, for_device)
 }
 
 /// The host-side greedy choice over one logits row: the lowest index that

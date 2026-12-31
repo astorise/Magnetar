@@ -1,0 +1,185 @@
+//! Decode passes that record themselves: a pass over several rows runs per node
+//! the first time, is captured the second and replayed from then on.
+
+use super::*;
+use crate::first_native_runtime::engine::{
+    RecordingStage, STEP_ADVANCING_ATTRIBUTES, SharedPassKey, shared_pass_input,
+};
+
+/// The stores a pass reads its history from and fills.
+pub(super) enum PassStores<'a> {
+    /// Every row's own, by graph input.
+    Rows(BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>),
+    /// One session's, for all rows.
+    Session(&'a LayerKvMap, KvStoreSpec),
+}
+
+/// A pass over one or more tokens of each of its sessions.
+pub(super) struct RecordedPass<'a> {
+    /// `None` runs the pass per node and records nothing.
+    pub(super) key: Option<SharedPassKey>,
+    pub(super) graphs: &'a CachedExtendGraph,
+    /// The first session's.
+    pub(super) cache: &'a KvCacheId,
+    /// Each graph input that this pass writes.
+    pub(super) inputs: Vec<(&'static str, HostTensor)>,
+    pub(super) stores: PassStores<'a>,
+    /// How many rows the first session's stores hold.
+    pub(super) position: u64,
+}
+
+impl ProductionLoadedModel {
+    /// Where the pass of `key` is in its sequence. A model that does not
+    /// replay, or whose Provider captures nothing, runs every pass per node.
+    pub(super) fn recorded_pass_stage(
+        &self,
+        key: &SharedPassKey,
+    ) -> Result<RecordingStage, InferenceApiError> {
+        let replay = &self.step_replay;
+        replay.drop_on_revocation(self.runtime.kernel_registry().revocation_epoch());
+        let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
+        Ok(if replay.is_enabled() && executor.supports_step_capture() {
+            replay.shared_pass_stage(key)
+        } else {
+            RecordingStage::Declined
+        })
+    }
+
+    /// Runs a pass: per node the first time its key comes, then captured, then
+    /// replayed.
+    pub(super) fn run_recorded_pass(
+        &mut self,
+        pass: RecordedPass<'_>,
+        plan: &mut PreparedExecutionPlan,
+        events: &mut Vec<PerNodeCausalEvent>,
+    ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+        let RecordedPass {
+            key,
+            graphs,
+            cache,
+            inputs,
+            stores,
+            position,
+        } = pass;
+        let (resident, kv_history, kv_stores) = match stores {
+            PassStores::Rows(resident) => (resident, None, None),
+            PassStores::Session(history, stores) => (BTreeMap::new(), Some(history), Some(stores)),
+        };
+        let stage = match &key {
+            Some(key) => self.recorded_pass_stage(key)?,
+            None => RecordingStage::Declined,
+        };
+        let replay = self.step_replay.clone();
+        let recording = key
+            .filter(|_| stage != RecordingStage::Declined)
+            .map(|key| (key.namespace(), key));
+        let mut warms = recording.is_some();
+        let captures = match stage {
+            RecordingStage::Replay(recorded) if position >= recorded.0.position => {
+                let values = inputs.iter().map(|(_, tensor)| tensor.clone()).collect();
+                let replayed =
+                    replay_decode_step(&mut self.runtime, &recorded.0, values, position, None)?;
+                if let Some((_, key)) = &recording {
+                    if let Some((output, _)) = replayed {
+                        replay.shared_pass_replayed(key);
+                        return Ok(output);
+                    }
+                    if !replay.shared_pass_was_replayed(key) {
+                        replay.decline_shared_pass(key.clone());
+                        warms = false;
+                    }
+                }
+                false
+            }
+            // The same stores, from an earlier position.
+            RecordingStage::Replay(_) | RecordingStage::Capture => true,
+            RecordingStage::Warm | RecordingStage::Declined => false,
+        };
+        if captures && let Some((namespace, key)) = &recording {
+            let captured = self.execution_engine.capture_step(
+                &mut self.runtime,
+                StepToCapture {
+                    cache,
+                    graph: &graphs.graph,
+                    memo: &graphs.memo,
+                    inputs: inputs
+                        .iter()
+                        .map(|(edge, tensor)| {
+                            let resource = shared_pass_input(namespace, edge);
+                            (TensorEdgeId::new(*edge), resource, tensor.clone())
+                        })
+                        .collect(),
+                    input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                    resident: resident.clone(),
+                    kv_history,
+                    position,
+                    resource_namespace: Some(namespace),
+                    advancing_attributes: &STEP_ADVANCING_ATTRIBUTES,
+                },
+                plan,
+                &self.instance,
+                events,
+                kv_stores,
+            );
+            let captured = match captured {
+                Ok(captured) => captured,
+                Err(error) => {
+                    // The next pass may be long in coming.
+                    replay.forget_shared_pass(key);
+                    self.release_ended_passes()?;
+                    return Err(error);
+                }
+            };
+            if let Some((recorded, output)) = captured {
+                trace_step_capture("captured", format!("pass of group {namespace}"));
+                replay.record_shared_pass(key.clone(), recorded);
+                return Ok(output);
+            }
+            replay.decline_shared_pass(key.clone());
+            warms = false;
+        }
+        // Outside a namespace, the pass's own resources belong to the first
+        // session's cache, and go with it.
+        let namespace = recording.as_ref().filter(|_| warms);
+        let output = execute_first_native_graph_with_resident_input(
+            &mut self.runtime,
+            &self.fixture,
+            &self.instance,
+            cache,
+            &graphs.graph,
+            plan,
+            (inputs.into_iter())
+                .map(|(edge, tensor)| (TensorEdgeId::new(edge), tensor))
+                .collect(),
+            resident,
+            kv_history,
+            Some(position),
+            events,
+            MaterializedEdges::Only(&["logits"]),
+            Some(&graphs.memo),
+            kv_stores,
+            namespace.map(|(namespace, _)| namespace.as_str()),
+            true,
+            None,
+        );
+        if let Some((_, key)) = namespace
+            && output.is_ok()
+        {
+            replay.shared_pass_warmed(key.clone());
+            self.execution_engine.bound_shared_passes(&self.runtime);
+        }
+        // This pass failed, or its capture did, or it may have taken the place
+        // of an older one.
+        if recording.is_some() || output.is_err() {
+            self.release_ended_passes()?;
+        }
+        output
+    }
+
+    fn release_ended_passes(&mut self) -> Result<(), InferenceApiError> {
+        let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
+        self.execution_engine
+            .release_ended_shared_passes(&mut self.runtime, &executor);
+        Ok(())
+    }
+}
