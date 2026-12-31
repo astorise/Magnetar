@@ -159,11 +159,29 @@ fn run(
 
 #[test]
 fn ngram_prefers_longest_suffix_and_most_recent_occurrence() {
-    let drafter = NgramDraftSource::new(3).unwrap();
-    // Suffix [5, 6] occurs at index 0 (followed by 7) and index 3 (followed by 9).
-    let history = [5, 6, 7, 5, 6, 9, 1, 5, 6];
+    let drafter = NgramDraftSource::new(4).unwrap();
+    // Suffix [4, 5, 6] occurs at index 0 (followed by 7) and index 4 (followed by 9).
+    let history = [4, 5, 6, 7, 4, 5, 6, 9, 1, 4, 5, 6];
     assert_eq!(drafter.propose(&history, 2), vec![9, 1]);
-    assert_eq!(drafter.propose(&history, 10), vec![9, 1, 5, 6]);
+    assert_eq!(drafter.propose(&history, 10), vec![9, 1, 4, 5, 6]);
+    // Suffix [3, 4, 5, 6] occurs too, earlier: the longer match wins.
+    let history = [3, 4, 5, 6, 7, 4, 5, 6, 9, 3, 4, 5, 6];
+    assert_eq!(drafter.propose(&history, 1), vec![7]);
+}
+
+/// One or two repeated tokens say too little about the next one, unless the
+/// source was asked to match no more.
+#[test]
+fn ngram_drafts_nothing_after_a_short_match() {
+    let history = [5, 6, 7, 1, 5, 6];
+    for max_ngram in 3..=MAX_NGRAM_LENGTH {
+        let drafter = NgramDraftSource::new(max_ngram).unwrap();
+        assert!(drafter.propose(&history, 4).is_empty(), "{max_ngram}");
+    }
+    for max_ngram in [1, 2] {
+        let drafter = NgramDraftSource::new(max_ngram).unwrap();
+        assert_eq!(drafter.propose(&history, 1), vec![7], "{max_ngram}");
+    }
 }
 
 #[test]

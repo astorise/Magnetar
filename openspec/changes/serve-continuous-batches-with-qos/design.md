@@ -23,7 +23,7 @@ The Reference CPU in f32, one Device, the registered Qwen Component: the first p
 | E05 | [`scheduler`](../../specs/scheduler/spec.md) | `Runtime::route_generation_instance`, among the instances the manager admits |
 | E06 | [`inference-api`](../../specs/inference-api/spec.md) | Priority classes with aging, deadlines and wall-clock budgets, bounded streams, cancellation of one session |
 
-Outside the profile, the outcome is explicit: `Unsupported` for speculation and adapter sets, a whole-prompt step for a model that cannot split its prompts, `MemoryAdmissionFailed` for a session that fits nowhere.
+Outside the profile, the outcome is explicit: `Unsupported` for adapter sets, a whole-prompt step for a model that cannot split its prompts, `MemoryAdmissionFailed` for a session that fits nowhere.
 
 ### Identity, eligibility and recovery
 

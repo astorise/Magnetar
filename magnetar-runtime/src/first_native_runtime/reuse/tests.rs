@@ -159,10 +159,15 @@ fn generate_with(
         .expect("generation succeeds")
 }
 
+/// Drafts after one repeated token, where a request drafts after three by
+/// default: the fixture's short answers repeat no longer run, and these tests
+/// are about passes with drafts. The default source has a test of its own,
+/// `the_default_source_gives_the_loops_tokens`.
 fn speculative(k: usize) -> SpeculationSettings {
     SpeculationSettings {
         enabled: true,
         max_draft_tokens: k,
+        source: DraftSourceKind::NGram { max_ngram: 1 },
         ..SpeculationSettings::default()
     }
 }
@@ -569,12 +574,39 @@ fn sampled_tokens_are_identical_with_speculation() {
     }
 }
 
+/// A model whose replayed steps select their token, or the candidates it is
+/// drawn from, where their logits are.
+fn model_selecting_on_its_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    executor.select_greedy.store(true, Ordering::SeqCst);
+    let provider = ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    };
+    let model = loaded_model_on(production_shaped_canonical_fixture(), Arc::new(provider));
+    (model, executor)
+}
+
 #[test]
 fn penalties_filters_and_processors_are_identical_with_speculation() {
-    let mut model = loaded_model();
-    let tokens = prompt_tokens(&mut model, "abababab");
+    let on_the_host = compare_penalties_filters_and_processors(&mut loaded_model());
+    let (mut model, _) = model_selecting_on_its_device();
+    let on_the_device = compare_penalties_filters_and_processors(&mut model);
+    assert_eq!(on_the_device, on_the_host);
+    let stats = model.device_selection_stats();
+    assert!(stats.settled_greedy_columns > 0, "{stats:?}");
+    assert!(stats.settled_candidate_selections > 0, "{stats:?}");
+}
+
+/// The answers of `model`, each checked to be the same with speculation.
+fn compare_penalties_filters_and_processors(
+    model: &mut ProductionLoadedModel,
+) -> Vec<Vec<TokenId>> {
+    let mut answers = Vec::new();
+    let tokens = prompt_tokens(model, "abababab");
     for base in [GenerationParameters::greedy(), sampled(42), sampled(7777)] {
-        let unfiltered = generate_with(&mut model, &tokens, base.clone(), SAMPLED_TOKENS)
+        let unfiltered = generate_with(model, &tokens, base.clone(), SAMPLED_TOKENS)
             .result
             .output
             .generated_token_ids;
@@ -609,13 +641,14 @@ fn penalties_filters_and_processors_are_identical_with_speculation() {
         ] {
             let label = format!("{name}, seed {:?}", parameters.seed);
             let expected = assert_speculation_matches_the_loop(
-                &mut model,
+                model,
                 &tokens,
                 &parameters,
                 &mut counts,
                 &label,
             );
             assert_eq!(expected != unfiltered, changes_tokens, "{label}");
+            answers.push(expected);
         }
         assert!(
             counts.accepted > 0,
@@ -628,6 +661,7 @@ fn penalties_filters_and_processors_are_identical_with_speculation() {
             base.seed
         );
     }
+    answers
 }
 
 #[test]
@@ -1160,6 +1194,47 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     assert_eq!(stats.accepted_tokens, 0, "{stats:?}");
 }
 
+/// The default source drafts after three repeated tokens. A request that may
+/// only give two tokens soon repeats as many.
+#[test]
+fn the_default_source_gives_the_loops_tokens() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abababab");
+    // Two tokens that the model gives at this temperature.
+    let free = generate_with(&mut model, &tokens, sampled(SEEDS[0]), SAMPLED_TOKENS);
+    let free = free.result.output.generated_token_ids;
+    let other = free.iter().find(|token| **token != free[0]);
+    let allowed = vec![free[0], *other.expect("two tokens")];
+    let (mut drafted, mut accepted) = (0, 0);
+    for seed in SEEDS {
+        let parameters = GenerationParameters {
+            allowed_token_ids: Some(allowed.clone()),
+            ..sampled(seed)
+        };
+        let expected = generate_with(&mut model, &tokens, parameters.clone(), SAMPLED_TOKENS);
+        for k in [1, 4, 7] {
+            let settings = SpeculationSettings {
+                enabled: true,
+                max_draft_tokens: k,
+                ..SpeculationSettings::default()
+            };
+            let parameters = parameters.clone().with_speculation(settings);
+            let run = generate_with(&mut model, &tokens, parameters, SAMPLED_TOKENS);
+            assert_eq!(
+                run.result.output.generated_token_ids, expected.result.output.generated_token_ids,
+                "seed {seed}, k={k}"
+            );
+            let stats = run.result.output.usage.speculation.expect("stats");
+            drafted += stats.drafted_tokens;
+            accepted += stats.accepted_tokens;
+        }
+    }
+    assert!(
+        0 < accepted && accepted < drafted,
+        "{accepted} of {drafted}"
+    );
+}
+
 /// Without speculation, the Device may select the tokens. With it, the host
 /// selects them from the rows of each pass. They are the same tokens.
 #[test]
@@ -1218,15 +1293,7 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         (tokens, expected)
     };
     for pooled in [true, false] {
-        let executor = Arc::new(ReplayingExecutor::new());
-        executor.follow_storage.store(true, Ordering::Relaxed);
-        let mut model = loaded_model_on(
-            production_shaped_canonical_fixture(),
-            Arc::new(ReplayingProvider {
-                inner: ReferenceCpuProvider::new(),
-                executor: executor.clone(),
-            }),
-        );
+        let (mut model, executor) = model_selecting_on_its_device();
         if !pooled {
             model.kv_pool.set_max_bytes(0);
         }
@@ -1248,9 +1315,16 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         let stats = run.speculation.expect("stats");
         assert_eq!((stats.drafted_tokens, stats.accepted_tokens), (4, 3));
         let (captured, replayed, _) = executor.counts();
+        // A replayed step selects its token where its logits are, as the
+        // generation loop's does.
+        assert_eq!(
+            model.device_selection_stats().settled_greedy_columns,
+            replayed
+        );
+        // The second verification pass is captured too, for itself.
         assert_eq!(
             (captured, replayed),
-            (1, without_drafts - 2),
+            (1 + 1, without_drafts - 2),
             "pooled {pooled}: {without_drafts} steps without drafts"
         );
     }
@@ -1484,6 +1558,41 @@ fn eos_stop_returns_the_loops_tokens_on_every_route_with_either_output_policy() 
         };
         assert_eq!(returned, loop_tokens[..kept], "{output:?}");
         assert_eq!(finish, FinishReason::EosToken, "{output:?}");
+    }
+}
+
+/// A pass may check the end of the answer among its guesses, and right guesses
+/// after it: the answer stops there all the same.
+#[test]
+fn an_end_of_sequence_among_right_guesses_ends_the_answer() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, 6);
+    for (output, kept) in [(EosOutputPolicy::Exclude, 2), (EosOutputPolicy::Include, 3)] {
+        let mut checked = Vec::new();
+        let run = model
+            .generate_tokens_by_steps(
+                &tokens,
+                &GenerationParameters::greedy(),
+                6,
+                None,
+                &speculative(4),
+                EosStop {
+                    ids: &expected[2..3],
+                    output,
+                },
+                &mut |history, most| {
+                    let next = &expected[history.len() - tokens.len()..];
+                    checked.push(next[..most.min(next.len())].to_vec());
+                    checked.last().cloned().unwrap_or_default()
+                },
+                &mut |_| false,
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .expect("speculative generation runs");
+        assert_eq!(checked, [expected[1..5].to_vec()], "one pass checks it");
+        assert_eq!(run.tokens, expected[..kept], "{output:?}");
+        assert_eq!(run.finish_reason, FinishReason::EosToken, "{output:?}");
     }
 }
 

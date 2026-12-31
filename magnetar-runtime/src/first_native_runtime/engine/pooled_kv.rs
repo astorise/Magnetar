@@ -31,7 +31,8 @@ impl E2eRuntimeModelExecutionEngine {
                 .filter(|residency| residency.tensor.as_str().starts_with(&prefix))
                 .map(|residency| residency.tensor.clone())
                 .collect();
-            for resource in &namespaced {
+            let inputs = self.step_replay.take_set_inputs(set.id);
+            for resource in namespaced.iter().chain(&inputs) {
                 release_pending_kv_resource(runtime, &provider, resource);
             }
             // A layer that reuses an earlier layer's K/V has no store.
@@ -50,15 +51,20 @@ impl E2eRuntimeModelExecutionEngine {
         }
     }
 
-    /// Releases the store sets the pool keeps for later requests. Says whether
-    /// there were any.
+    /// Releases the store sets the pool keeps for later requests, and the
+    /// recorded passes of several sessions, which any later one makes again.
+    /// Says whether there was anything.
     pub(in crate::first_native_runtime) fn release_free_kv_sets(
         &self,
         runtime: &mut Runtime,
     ) -> bool {
         let freed = self.kv_pool.drain_free();
         self.release_pooled_kv_sets(runtime, &freed);
-        !freed.is_empty()
+        self.step_replay.release_passes_of_several_sessions();
+        let provider = (self.step_replay.shared_passes_provider())
+            .and_then(|binding| resolve_kernel_execution_provider(runtime, &binding).ok());
+        let left = provider.is_some_and(|it| self.release_ended_shared_passes(runtime, &it));
+        left || !freed.is_empty()
     }
 
     /// [`Self::execute_step`]; a step that lacks memory is retried once after

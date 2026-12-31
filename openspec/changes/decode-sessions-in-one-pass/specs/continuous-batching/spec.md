@@ -22,6 +22,40 @@ Runtime SHALL be able to run the next decode step of several sessions of one loa
 - **WHEN** they decode at the same step
 - **THEN** no pass holds sessions of both sets
 
+### Requirement: A Recorded Pass Serves Its Own Sessions
+
+Where a Provider captures steps, Runtime SHALL replay the pass of a group of sessions that decode together again and again. A recording SHALL be replayed only for the stores it was captured on, under the same pinned Kernels, and with every session as far ahead of the others as it was then. A replayed pass SHALL give each session the logits of its own step. The recordings held SHALL be bounded in number and in memory, and each SHALL be released no later than the stores it fills. A pass that fails or panics SHALL leave no capture open.
+
+#### Scenario: The same sessions decode together
+
+- **GIVEN** two sessions whose shared pass was captured
+- **WHEN** they decode together again, in either order
+- **THEN** the pass is replayed, and each session gets the logits its own step gives
+
+#### Scenario: One session ran a step alone
+
+- **GIVEN** two sessions whose shared pass was captured
+- **WHEN** one of them runs a step alone and they then decode together
+- **THEN** the recording is not replayed, and each session gets the logits its own step gives
+
+#### Scenario: The sessions end
+
+- **GIVEN** sessions with stores of their own whose shared pass was captured
+- **WHEN** one of them ends
+- **THEN** the recording and the resources of the pass are released
+
+#### Scenario: The recordings hold more memory than they may
+
+- **GIVEN** recorded groups whose passes hold all the memory that recordings may hold together
+- **WHEN** another group runs its first pass
+- **THEN** the oldest group's recording is released, and that of the latest group is kept
+
+#### Scenario: A captured pass panics
+
+- **GIVEN** a group whose pass is being captured
+- **WHEN** a Kernel submission panics
+- **THEN** the Provider's capture is discarded, and each session's next step gives the logits its own step gives
+
 ### Requirement: Sessions That Cannot Share A Pass Decode Alone
 
 Runtime SHALL decode sessions one after the other wherever a shared pass is not known to give each its own result: a Provider that does not implement the operators, a graph holding an operator not known to compute each row by itself, recurrent state, a history that is not kept in f32 stores in place, a model spread over several Devices, or a session older than a Kernel revocation. A model SHALL answer the same requests whether or not its sessions can share a pass.

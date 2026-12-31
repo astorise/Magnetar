@@ -1547,6 +1547,9 @@ pub struct ProductionLoadedModel {
     pub(super) step_replay: StepReplay,
     /// The policy of every step this instance samples.
     pub(super) sampling_policy: SamplingPolicy,
+    /// Whether the next pass of served sessions may begin before the last one's
+    /// tokens are committed.
+    pub(super) launches_ahead: bool,
     /// Pooled in-place KV stores of bucketed prefills, shared with the
     /// engine (`replay-bucketed-prefill`).
     pub(super) kv_pool: KvStorePool,
@@ -2126,6 +2129,7 @@ impl ProductionLoadedModel {
                     != Ok("0"),
                 ..SamplingPolicy::default()
             },
+            launches_ahead: std::env::var("MAGNETAR_LAUNCH_AHEAD").as_deref() != Ok("0"),
             kv_pool,
             expert_ranking,
             expert_ranking_handoff,
@@ -2303,6 +2307,14 @@ impl ProductionLoadedModel {
     /// the tokens are the same either way.
     pub fn set_device_selection(&mut self, enabled: bool) {
         self.sampling_policy.allow_provider_assisted = enabled;
+    }
+
+    /// Whether sessions served together may begin their next pass on the Device
+    /// before the host has dealt with the tokens of the last one
+    /// (`launch-the-next-pass-early`). On by default, off with
+    /// `MAGNETAR_LAUNCH_AHEAD=0`; the tokens are the same either way.
+    pub fn set_launch_ahead(&mut self, enabled: bool) {
+        self.launches_ahead = enabled;
     }
 
     /// Turns decode programs (`compile-decode-programs-at-load`) on or off
