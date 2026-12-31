@@ -3,6 +3,7 @@
 use super::super::super::kernel_delivery_tests::{delivered_in, names};
 use super::super::super::kernel_release_tests::{Model, load};
 use super::super::together::NotShared;
+use super::together_tests::rows;
 use super::*;
 use crate::KernelObservationKind;
 use crate::KernelSwapState;
@@ -352,13 +353,13 @@ fn a_pass_takes_sessions_under_the_same_pins_and_no_older_than_a_revocation() {
     assert!(!before.decodes_beside(&after), "another set of pins");
     let mixed = model
         .model
-        .step_decode_together(&mut [&mut before, &mut after]);
+        .step_decode_together(rows([&mut before, &mut after]));
     assert!(matches!(mixed, Err(NotShared::Unsupported(_))), "{mixed:?}");
 
     assert!(after.decodes_beside(&beside));
     model
         .model
-        .step_decode_together(&mut [&mut after, &mut beside])
+        .step_decode_together(rows([&mut after, &mut beside]))
         .expect("both hold the pinned kernel");
     for session in [&mut after, &mut beside] {
         let logits = session.pending.as_ref().expect("a step").logits.clone();
@@ -368,7 +369,7 @@ fn a_pass_takes_sessions_under_the_same_pins_and_no_older_than_a_revocation() {
     revoke(&mut model, &delivery);
     let revoked = model
         .model
-        .step_decode_together(&mut [&mut after, &mut beside]);
+        .step_decode_together(rows([&mut after, &mut beside]));
     assert!(
         matches!(revoked, Err(NotShared::Unsupported(_))),
         "{revoked:?}"

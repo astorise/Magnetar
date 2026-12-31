@@ -57,13 +57,17 @@ A verification pass writes the K/V rows of all its `length` rows in place, but c
 
 ### 3. Draft sources
 
-- **n-gram (stage 1)**: find the longest suffix (up to `n` tokens, default 3) of the request's tokens that also occurs earlier in the prompt or output; propose the `k` tokens that followed its most recent earlier occurrence. Host-side, O(length) per step with a rolling index; no model.
+- **n-gram (stage 1)**: find the longest suffix (from 3 to `n` tokens, default 3; `n` tokens exactly when `n` is below 3) of the request's tokens that also occurs earlier in the prompt or output; propose the `k` tokens that followed its most recent earlier occurrence. Host-side, O(length) per step with a rolling index; no model. A source that may match 3 tokens or more does not try one or two: the token that followed them before is too often not the next one, and a verification pass costs more than a decode step. A caller that sets `n` to 1 or 2 asks for that, and gets it.
 - **Draft model (stage 2)**: a second Model Instance, loaded and trust-verified like any other, with the same tokenizer (checked by tokenizer identity). It decodes `k` tokens with its own KV, then, after verification, its KV is advanced or trimmed to the accepted prefix (same in-place rule) and fed the target's correction. It may live on another Device; resolution and affinity apply as for any instance.
 - **MTP (stage 3)**: a Component declares heads (count, output edges); the decode graph also emits their logits; the Runtime takes their argmax (greedy) as the next step's drafts. Needs a Component for a model family that ships MTP heads, which is part of the DeepSeek/Qwen3-Next Component work.
 
 ### 4. Capture and scheduling
 
 A verify step with a fixed `k` has fixed shapes, so it is captured and replayed like a decode step (position and key count advancing). The draft length is adapted only among a few captured lengths (for example 1, 2, 4), each captured once. If acceptance makes speculation slower than target-only decode (measured per request over a window), the request falls back to target-only steps.
+
+The recorded passes are those that several sessions share (`decode-sessions-in-one-pass`), here with the rows of one session: the first pass of a length runs per node, the second is captured and the next ones are replayed. The lengths are 1, 2, 4 and 7 drafts (the hard cap). A pass with another number of drafts runs as the next length up: it repeats its last token in the rows it has no draft for, their logits are dropped, and the rows they write are past the committed ones, where the next step writes. When the stores have no room for these rows, the pass runs its own rows and is not recorded. A graph with recurrent state is never recorded, since its state is another tensor after each step. A recording is over one store set and goes with it, or with the request when the stores are its own. A recording that the Provider does not replay even once is not made again: capturing each pass would cost more than running it per node.
+
+A step without drafts selects its token as the generation loop does, on the Device when the request allows it. The tokens of a pass are selected on the host, from the rows it returns.
 
 A step that has no draft is the request's ordinary decode step, with its recording or its program, and not a verification pass of one row. A request whose text repeats nothing then costs what it costs without speculation. Such a step can follow a verification pass, so a request's step is captured once one ran per node, and no longer from its second token on.
 

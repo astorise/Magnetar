@@ -1,6 +1,6 @@
 //! Unit tests: one decode step of several sessions in one pass.
 
-use super::super::together::NotShared;
+use super::super::together::{NotShared, PassRow};
 use super::*;
 
 /// Three layers whose two query heads share one KV head.
@@ -12,7 +12,7 @@ pub(super) fn deep_model() -> ProductionLoadedModel {
 }
 
 /// Sessions of `prompts`, each prefilled and holding its first token.
-fn prefilled(
+pub(super) fn prefilled(
     model: &mut ProductionLoadedModel,
     prompts: &[&str],
     max_new: usize,
@@ -31,23 +31,33 @@ fn prefilled(
         .collect()
 }
 
-fn together(
+/// The rows of a pass over `sessions`, which gives each one its logits.
+pub(super) fn rows<'a>(
+    sessions: impl IntoIterator<Item = &'a mut FirstNativeStepSession>,
+) -> Vec<PassRow<'a>> {
+    let row = |session| PassRow {
+        session,
+        selecting: None,
+    };
+    sessions.into_iter().map(row).collect()
+}
+
+pub(super) fn together(
     model: &mut ProductionLoadedModel,
     sessions: &mut [FirstNativeStepSession],
 ) -> Result<Vec<Vec<f32>>, NotShared> {
-    let mut steps: Vec<_> = sessions.iter_mut().collect();
-    model.step_decode_together(&mut steps)?;
+    model.step_decode_together(rows(sessions.iter_mut()))?;
     Ok(sessions
         .iter()
         .map(|session| session.pending.as_ref().expect("a step").logits.clone())
         .collect())
 }
 
-fn bits(logits: &[f32]) -> Vec<u32> {
+pub(super) fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|value| value.to_bits()).collect()
 }
 
-const PROMPTS: [&str; 3] = ["abcdefgh", "hi", "hey you"];
+pub(super) const PROMPTS: [&str; 3] = ["abcdefgh", "hi", "hey you"];
 
 /// Sessions at different positions, each over its own rows, get from one pass
 /// the very logits they get alone, step after step.
@@ -218,11 +228,51 @@ fn sessions_that_cannot_share_a_pass_are_refused() {
     sessions[1].request.parameters.adapter_set = None;
 
     model.graph_cache.set_extend_graph_export(false);
-    assert_eq!(model.sessions_per_pass(), None);
+    let reason = model.sessions_per_decode_pass().expect_err("no such graph");
+    assert!(reason.contains("Component"), "{reason}");
     refused(together(&mut model, &mut sessions), "no extend graph");
     model.graph_cache.set_extend_graph_export(true);
 
     assert!(together(&mut model, &mut sessions).is_ok(), "then they can");
+}
+
+/// An operator is told whether the model shares passes before any does.
+#[test]
+fn a_model_says_whether_its_sessions_share_passes() {
+    for model in [loaded_model(), deep_model()] {
+        assert_eq!(
+            model.sessions_per_decode_pass(),
+            Ok(ATTENTION_BY_ROW_MAX_ROWS)
+        );
+    }
+}
+
+/// So is why it does not: its Provider lacks a Kernel, or it is split over
+/// Devices.
+#[test]
+fn a_model_says_why_its_sessions_decode_alone() {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.one_session_a_step.store(true, Ordering::Relaxed);
+    let mut model = loaded_model_on(
+        production_shaped_canonical_fixture(),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor,
+        }),
+    );
+    let reason = model.sessions_per_decode_pass().expect_err("no Kernel");
+    assert!(reason.contains("`rope-by-row`"), "{reason}");
+    let mut sessions = prefilled(&mut model, &PROMPTS[..2], 3);
+    assert_eq!(
+        together(&mut model, &mut sessions),
+        Err(NotShared::Unsupported(reason)),
+        "what the pass itself answers"
+    );
+
+    let model = loaded_model();
+    model.graph_cache.set_tensor_parallel(true);
+    let reason = model.sessions_per_decode_pass().expect_err("two Devices");
+    assert!(reason.contains("Devices"), "{reason}");
 }
 
 /// A session of the pass with no committed token has no row to decode: the
@@ -253,6 +303,8 @@ fn histories_in_another_precision_decode_alone() {
         together(&mut model, &mut sessions),
         Err(NotShared::Unsupported(_))
     ));
+    let reason = model.sessions_per_decode_pass().expect_err("bf16 stores");
+    assert!(reason.contains("f32"), "{reason}");
     for session in &mut sessions {
         model.step_decode(session).expect("a lone step");
     }
@@ -295,16 +347,16 @@ fn each_adapter_set_gets_its_own_pass() {
             let first = executor.prefill(&whole).expect("the prompt is complete");
             assert_eq!(token(first), expected[0], "{id}");
         }
-        let ran = executor.decode_together(&ids);
+        let mut ran = executor.decode_together(&ids);
+        assert_eq!(ids.len() - ran.len(), alone, "{count} sessions");
         assert_eq!(executor.shared_passes, passes, "{count} sessions");
         for id in &ids {
-            let second = match ran.get(id) {
-                Some(millis) => executor.select_decoded(*id, *millis),
-                None => executor.decode(*id),
+            let second = match ran.remove(id) {
+                Some(shared) => executor.select_decoded(*id, shared),
+                None => executor.decode(*id, false),
             };
             assert_eq!(token(second), expected[1], "{id}");
         }
-        assert_eq!(ids.len() - ran.len(), alone, "{count} sessions");
     }
 }
 

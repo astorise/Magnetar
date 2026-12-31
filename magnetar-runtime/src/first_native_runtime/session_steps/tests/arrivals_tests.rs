@@ -8,7 +8,7 @@ use crate::sampling_plan::{FallbackPolicy, ProviderSamplingCapability, REFERENCE
 use crate::serving_loop::QosProfile;
 
 /// A step holds two chunks of four rows.
-fn policy() -> ServingPolicy {
+pub(super) fn policy() -> ServingPolicy {
     ServingPolicy {
         max_step_tokens: 8,
         max_prefill_chunk_tokens: 4,
@@ -22,7 +22,7 @@ fn policy() -> ServingPolicy {
     }
 }
 
-fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
+pub(super) fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
     ProductionGenerationRequest {
         prompt: PromptInput::PlainText(prompt.into()),
         parameters: GenerationParameters::greedy(),
@@ -32,7 +32,7 @@ fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
     }
 }
 
-fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationRequest {
+pub(super) fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationRequest {
     let mut request = request(prompt, max_new);
     request.parameters.greedy = false;
     request.parameters.sampling_enabled = true;
@@ -43,13 +43,13 @@ fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationReques
 
 /// All that a client sees of one answer.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Answer {
-    events: Vec<GenerationStreamEvent>,
-    ended: Option<Result<GenerationResult, InferenceApiError>>,
+pub(super) struct Answer {
+    pub(super) events: Vec<GenerationStreamEvent>,
+    pub(super) ended: Option<Result<GenerationResult, InferenceApiError>>,
 }
 
 impl Answer {
-    fn tokens(&self) -> Vec<TokenId> {
+    pub(super) fn tokens(&self) -> Vec<TokenId> {
         self.events
             .iter()
             .filter_map(|event| match event {
@@ -59,7 +59,7 @@ impl Answer {
             .collect()
     }
 
-    fn result(&self) -> &GenerationResult {
+    pub(super) fn result(&self) -> &GenerationResult {
         self.ended
             .as_ref()
             .expect("the session is over")
@@ -69,7 +69,7 @@ impl Answer {
 
     /// Without what differs between two runs of one request: names, and the
     /// times, of which only the presence stays.
-    fn comparable(mut self) -> Self {
+    pub(super) fn comparable(mut self) -> Self {
         let untimed = |usage: &mut GenerationUsage| {
             usage.prefill_duration_millis = usage.prefill_duration_millis.map(|_| 0);
             usage.decode_duration_millis = usage.decode_duration_millis.map(|_| 0);
@@ -90,7 +90,10 @@ impl Answer {
 }
 
 /// The generation loop's answer to `request` on its own.
-fn alone(model: &mut ProductionLoadedModel, request: ProductionGenerationRequest) -> Answer {
+pub(super) fn alone(
+    model: &mut ProductionLoadedModel,
+    request: ProductionGenerationRequest,
+) -> Answer {
     let mut events = Vec::new();
     let ended = model
         .generate_streaming(request, None, &mut |event| {
@@ -106,13 +109,13 @@ fn alone(model: &mut ProductionLoadedModel, request: ProductionGenerationRequest
 
 /// Answers by session, and the sessions in the order of their events.
 #[derive(Default)]
-struct Served {
-    answers: BTreeMap<ServingSessionId, Answer>,
+pub(super) struct Served {
+    pub(super) answers: BTreeMap<ServingSessionId, Answer>,
     order: Vec<ServingSessionId>,
 }
 
 impl Served {
-    fn step(&mut self, serving: &mut ProductionServing<'_>) {
+    pub(super) fn step(&mut self, serving: &mut ProductionServing<'_>) {
         for event in serving.step() {
             self.order.push(event.session);
             let answer = self.answers.entry(event.session).or_default();
@@ -124,7 +127,7 @@ impl Served {
         }
     }
 
-    fn finish(&mut self, serving: &mut ProductionServing<'_>) {
+    pub(super) fn finish(&mut self, serving: &mut ProductionServing<'_>) {
         for _ in 0..200 {
             if serving.is_idle() {
                 return;
@@ -455,6 +458,8 @@ fn a_request_that_cannot_be_served_is_refused_at_once() {
         enabled: true,
         ..SpeculationSettings::default()
     };
+    // `generate` refuses the two together as well.
+    speculative.parameters.kv_precisions = Some(KvPrecisions::default());
     let mut adapted = request("hi", 2);
     adapted.parameters = adapted.parameters.with_adapter_set(serving_adapter());
     let mut serving = model.serve(policy()).expect("a valid policy");
@@ -515,7 +520,7 @@ fn a_budget_spent_waiting_ends_the_session_before_its_first_token() {
 }
 
 /// The allocations that `model`'s Memory Manager counts.
-fn live(model: &ProductionLoadedModel) -> usize {
+pub(super) fn live(model: &ProductionLoadedModel) -> usize {
     model
         .runtime
         .memory()
@@ -675,7 +680,7 @@ fn a_session_without_memory_waits_for_another_to_end() {
 }
 
 /// A model on a Provider that zeroes KV stores on its Device.
-fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+pub(super) fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
     let executor = Arc::new(ReplayingExecutor::new());
     (model_on_the_device_of(&executor), executor)
 }
@@ -1060,6 +1065,51 @@ fn sessions_that_decode_together_share_their_passes() {
     );
 }
 
+/// More sessions than a pass takes run several of them, the sessions with the
+/// largest stores in the first: its recording serves the next one too. In
+/// their order of arrival, neither pass here would have stores that fit the
+/// other's recording, and each would be captured at every step.
+#[test]
+fn two_full_passes_replay_one_recording() {
+    let (mut model, executor) = model_on_a_device();
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    let most = model.sessions_per_pass().expect("the model shares passes");
+    let requests: Vec<_> = (0..2 * most)
+        .map(|index| match index {
+            0 => request("abcdefgh", 20),
+            _ if index < most => request("abcdefgh", 6),
+            _ => request("abcdefgh", 12),
+        })
+        .collect();
+    let policy = ServingPolicy {
+        max_step_tokens: 8 * most,
+        max_active_sessions: 2 * most,
+        kv_capacity_tokens: 32 * 2 * most,
+        ..policy()
+    };
+    let mut serving = model.serve(policy).expect("a valid policy");
+    for request in &requests {
+        serving
+            .submit(request.clone(), None, QosProfile::Interactive)
+            .expect("submitted");
+    }
+    let mut served = Served::default();
+    while serving.executor.shared_passes == 0 {
+        served.step(&mut serving);
+    }
+    let (captured, replayed, _) = executor.counts();
+    for _ in 0..3 {
+        served.step(&mut serving);
+    }
+    assert!(served.answers.values().all(|answer| answer.ended.is_none()));
+    assert_eq!(serving.executor.shared_passes, 8);
+    // The first step ran one pass per node and captured the other, whose
+    // stores are the smaller ones; the first pass is captured in turn.
+    let after = executor.counts();
+    assert_eq!((after.0 - captured, after.1 - replayed), (1, 5));
+    served.finish(&mut serving);
+}
+
 /// A session alone, or a model that cannot share a pass, decodes as before.
 #[test]
 fn a_session_alone_shares_no_pass() {
@@ -1109,4 +1159,53 @@ fn a_failed_pass_costs_no_answer() {
         (50..super::super::serving::LONE_STEPS_AFTER_A_FAILED_PASS).contains(&left),
         "tried once: {left} lone steps left"
     );
+}
+
+/// The stores of as many sessions as a pass takes are kept for those that come
+/// later, and so is each recording that names them: of the passes, and of the
+/// prompts, whose captures leave one another's inputs alone.
+#[test]
+fn what_a_full_pass_recorded_outlives_its_sessions() {
+    let (mut model, executor) = model_on_a_device();
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    let most = model.sessions_per_pass().expect("the model shares passes");
+    let policy = ServingPolicy {
+        max_step_tokens: 32 * most,
+        max_active_sessions: most,
+        kv_capacity_tokens: 32 * most,
+        ..whole_prompts()
+    };
+    let mut captured = Vec::new();
+    for _ in 0..4 {
+        let mut serving = model.serve(policy).expect("a valid policy");
+        for _ in 0..most {
+            (serving.submit(request("abcdefgh", 8), None, QosProfile::Interactive))
+                .expect("submitted");
+        }
+        Served::default().finish(&mut serving);
+        assert_eq!(serving.executor.shared_passes, 7);
+        drop(serving);
+        captured.push(executor.counts().0);
+    }
+    // The pass at once; the prompt of each store at its second session.
+    let all = 1 + most as u64;
+    assert_eq!(captured, [1, all, all, all]);
+
+    // What names a set goes with it, the inputs of its recordings too.
+    let of_a_set = |model: &ProductionLoadedModel| {
+        let owner = |held: &MemoryAllocation| match &held.request.owner {
+            MemoryAllocationOwner::Session(owner) if owner.starts_with("decode") => {
+                Some(owner.clone())
+            }
+            _ => None,
+        };
+        (model.runtime.memory().allocations())
+            .filter(|held| held.state == MemoryAllocationState::Active)
+            .filter_map(owner)
+            .collect::<BTreeSet<_>>()
+    };
+    drop(alone(&mut model, request("abcdefgh", 8)));
+    assert_eq!(of_a_set(&model).len(), most + 1, "{:?}", of_a_set(&model));
+    assert!(model.release_free_kv_sets());
+    assert_eq!(of_a_set(&model), BTreeSet::new());
 }

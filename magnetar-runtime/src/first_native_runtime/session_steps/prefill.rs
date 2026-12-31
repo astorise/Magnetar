@@ -6,8 +6,9 @@ use super::*;
 // span one pass of the chunk-length graph over the rows before it. This is
 // the in-place chunked prefill the generation loop already runs for long
 // prompts (`execute_chunked_prefill`), so the committed KV is the KV a
-// whole-prompt prefill commits, and decode reads it unchanged. Every span
-// runs the first span's length; a shorter span is padded like a bucket.
+// whole-prompt prefill commits, and decode reads it unchanged. No span is
+// longer than the first one's length; a shorter one runs the graph of a bucket
+// that holds it, padded like a bucket's prompt.
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
@@ -19,7 +20,7 @@ impl ProductionLoadedModel {
     }
 
     /// Prefills the next `rows` prompt rows of a session as one pass at their
-    /// absolute position. The first span fixes the pass length for the whole
+    /// absolute position. The first span fixes the longest pass of the whole
     /// prompt. Returns `None` while the prompt is still arriving, and the last
     /// row's logits once the whole prompt is staged; that prefill then waits
     /// for its token commit like a whole-prompt one.
@@ -56,13 +57,20 @@ impl ProductionLoadedModel {
                 ),
             });
         }
-        let graphs = self.prompt_graphs(span_len)?;
-        graphs.follow_revocations(
-            &self.runtime,
-            &self.instance,
-            span_len,
-            &mut session.plans.prefill,
-        )?;
+        let graph_length = self.graph_cache.pass_length(rows, span_len);
+        let graphs = self.prompt_graphs(graph_length)?;
+        if graph_length == staged.graph_length {
+            graphs.follow_revocations(
+                &self.runtime,
+                &self.instance,
+                graph_length,
+                &mut session.plans.prefill,
+            )?;
+        } else {
+            self.plan_spans(session, &graphs, graph_length)?;
+            let staged = session.staged.as_mut().expect("staged prefill exists");
+            staged.graph_length = graph_length;
+        }
         let mut kv = if start == 0 {
             let mut kv = self
                 .execution_engine
@@ -84,7 +92,7 @@ impl ProductionLoadedModel {
         let ids = &session.request.input_token_ids[start as usize..(start + rows) as usize];
         let mut inputs = BTreeMap::from([(
             TensorEdgeId::new("input.token_ids"),
-            HostTensor::new([span_len], pad_prompt_ids(ids, span_len as usize))
+            HostTensor::new([graph_length], pad_prompt_ids(ids, graph_length as usize))
                 .map_err(runtime_generation_failed)?,
         )]);
         let materialized = if graphs.logits_row {
@@ -194,21 +202,7 @@ impl ProductionLoadedModel {
         }
         let prompt = session.prompt_token_count();
         let graphs = self.prompt_graphs(span_len)?;
-        // Only the prefill plan follows the pass length; the decode plan the
-        // request was prepared with serves every decode step, as it does for
-        // the generation loop.
-        session.plans.prefill = graphs
-            .prepared_plans_under(
-                &self.runtime,
-                &self.instance,
-                span_len,
-                &self.provider_binding,
-                &session.plans.prefill.pin_set,
-            )
-            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                reason: error.to_string(),
-            })?
-            .prefill;
+        self.plan_spans(session, &graphs, span_len)?;
         // A span at absolute row `start` writes `span_len` padded rows, and
         // `start` can be any row up to the last prompt row: a one-row span is
         // accepted and a shorter span is padded, so the furthest write ends at
@@ -228,9 +222,35 @@ impl ProductionLoadedModel {
         session.staged = Some(StagedPrefill {
             rows: 0,
             span_len,
+            graph_length: span_len,
             kv_stores,
         });
         session.phase = FirstNativeStepPhase::Prefilling;
+        Ok(())
+    }
+
+    /// Prepares the prefill plan of `session` for passes of `graphs`, which
+    /// have `graph_length` rows, under the kernels it is pinned to. The decode
+    /// plan the request was prepared with serves every decode step, as it does
+    /// for the generation loop.
+    fn plan_spans(
+        &self,
+        session: &mut FirstNativeStepSession,
+        graphs: &CachedGraphs,
+        graph_length: u64,
+    ) -> Result<(), InferenceApiError> {
+        session.plans.prefill = graphs
+            .prepared_plans_under(
+                &self.runtime,
+                &self.instance,
+                graph_length,
+                &self.provider_binding,
+                &session.plans.prefill.pin_set,
+            )
+            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                reason: error.to_string(),
+            })?
+            .prefill;
         Ok(())
     }
 

@@ -48,9 +48,11 @@ fn a_released_set_serves_the_next_request_of_its_capacity() {
 }
 
 #[test]
-fn the_pool_keeps_at_most_four_sets_per_capacity_bucket() {
+fn the_pool_keeps_as_many_sets_per_capacity_bucket_as_a_pass_has_sessions() {
     let pool = KvStorePool::with_max_bytes(1 << 20);
-    let keys: Vec<String> = (0..6).map(|key| key.to_string()).collect();
+    let keys: Vec<String> = (0..KV_POOL_SETS_PER_BUCKET + 2)
+        .map(|key| key.to_string())
+        .collect();
     let sets: Vec<u64> = keys
         .iter()
         .map(|key| {
@@ -59,7 +61,7 @@ fn the_pool_keeps_at_most_four_sets_per_capacity_bucket() {
                 .unwrap()
         })
         .collect();
-    // Six live requests hold six sets; freeing them keeps four.
+    // Each live request holds one; freeing them drops two.
     let mut dropped = Vec::new();
     for key in &keys {
         dropped.extend(pool.release(key));

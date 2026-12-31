@@ -657,6 +657,8 @@ impl E2eRuntimeModelExecutionEngine {
                 false
             }
         };
+        let input = decode_input_resource(&namespace);
+        (self.step_replay).keep_input_with_set(key.1, input.clone());
         if capture {
             let captured = self.capture_step(
                 runtime,
@@ -666,10 +668,11 @@ impl E2eRuntimeModelExecutionEngine {
                     memo: &graphs.decode_memo,
                     inputs: vec![(
                         TensorEdgeId::new("input.token_ids"),
-                        decode_input_resource(&namespace),
+                        input,
                         ids_tensor.clone(),
                     )],
                     input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                    resident: BTreeMap::new(),
                     kv_history: Some(&kv_state.layer_kv),
                     position: absolute_position,
                     resource_namespace: Some(&namespace),
@@ -749,6 +752,7 @@ impl E2eRuntimeModelExecutionEngine {
                     ids_tensor,
                 )],
                 input_owner: MemoryAllocationOwner::Session(namespace.to_string()),
+                resident: BTreeMap::new(),
                 kv_history: Some(&kv_state.layer_kv),
                 position: absolute_position,
                 resource_namespace: Some(namespace),
@@ -791,7 +795,7 @@ impl E2eRuntimeModelExecutionEngine {
         // The inputs are written before the capture starts, as the per-node
         // path writes them: a replay writes each step's values into them.
         let upload_clock = runtime.phase_ledger().clock();
-        let mut resident_inputs = BTreeMap::new();
+        let mut resident_inputs = step.resident.clone();
         let mut input_resources = Vec::new();
         for (edge, resource, tensor) in step.inputs {
             resident_inputs.insert(edge, (resource.clone(), tensor.shape.clone()));
@@ -828,6 +832,7 @@ impl E2eRuntimeModelExecutionEngine {
             return Ok(None);
         }
         let events_before = node_events.len();
+        let open = OpenCapture(&*executor);
         // Nothing is downloaded while capturing.
         let executed = execute_first_native_graph_with_resident_input(
             runtime,
@@ -850,16 +855,19 @@ impl E2eRuntimeModelExecutionEngine {
         );
         let end_clock = runtime.phase_ledger().clock();
         let captured = match executed {
-            Ok(output) => match executor.end_step_capture() {
-                Ok(capture) => Some((capture, output)),
-                Err(error) => {
-                    trace_step_capture("capture not ended", error);
-                    None
+            Ok(output) => {
+                std::mem::forget(open);
+                match executor.end_step_capture() {
+                    Ok(capture) => Some((capture, output)),
+                    Err(error) => {
+                        trace_step_capture("capture not ended", error);
+                        None
+                    }
                 }
-            },
+            }
             Err(error) => {
                 trace_step_capture("captured step failed", format!("{error:?}"));
-                executor.abort_step_capture();
+                drop(open);
                 None
             }
         };
@@ -887,7 +895,8 @@ impl E2eRuntimeModelExecutionEngine {
                 TensorEdgeId::new("logits"),
                 (logits.clone(), logits_shape.clone()),
             )]),
-        )?;
+        )
+        .inspect_err(|_| executor.release_step_capture(&capture))?;
         runtime
             .phase_ledger_mut()
             .record(materialize_clock, StepPhase::OutputMaterialize);
@@ -898,6 +907,7 @@ impl E2eRuntimeModelExecutionEngine {
             pin_set: execution_plan.pin_set.id(),
             position: step.position,
             inputs: input_resources,
+            resident: step.resident,
             logits: (logits, logits_shape),
             layer_kv: layer_kv.clone(),
             dispatch: dispatch.clone(),
@@ -925,6 +935,22 @@ impl E2eRuntimeModelExecutionEngine {
     }
 }
 
+/// A capture that a Provider has begun, discarded when dropped. A step that
+/// panics would otherwise leave the Provider capturing whatever runs next.
+struct OpenCapture<'a>(&'a dyn ProviderExecutionApi);
+
+impl Drop for OpenCapture<'_> {
+    fn drop(&mut self) {
+        let abort = std::panic::AssertUnwindSafe(|| self.0.abort_step_capture());
+        if std::thread::panicking() {
+            // A second panic would end the process.
+            let _ = std::panic::catch_unwind(abort);
+        } else {
+            abort();
+        }
+    }
+}
+
 /// A step [`E2eRuntimeModelExecutionEngine::capture_step`] runs inside a
 /// capture.
 pub(super) struct StepToCapture<'a> {
@@ -935,6 +961,8 @@ pub(super) struct StepToCapture<'a> {
     /// and this step's value.
     pub(super) inputs: Vec<(TensorEdgeId, TensorResourceId, HostTensor)>,
     pub(super) input_owner: MemoryAllocationOwner,
+    /// The graph inputs that the Provider holds and every replay reads there.
+    pub(super) resident: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
     pub(super) kv_history: Option<&'a LayerKvMap>,
     pub(super) position: u64,
     pub(super) resource_namespace: Option<&'a str>,
