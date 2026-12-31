@@ -200,7 +200,7 @@ fn producers_by_edge(graph: &ExecutionGraph) -> BTreeMap<&TensorEdgeId, &Executi
 
 /// Rewrites every edge's producer and consumer metadata from the nodes'
 /// inputs and outputs, so the topology stays consistent after a pass.
-fn sync_topology(graph: &mut ExecutionGraph) {
+pub(crate) fn sync_topology(graph: &mut ExecutionGraph) {
     let mut producers: BTreeMap<TensorEdgeId, ExecutionNodeId> = BTreeMap::new();
     let mut consumers: BTreeMap<TensorEdgeId, BTreeSet<ExecutionNodeId>> = BTreeMap::new();
     for (node_id, node) in &graph.nodes {
