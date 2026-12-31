@@ -95,6 +95,8 @@ Qwen2.5-0.5B on an RTX 3060, dense GPU suite, run 51750784736. The CUDA Provider
 - Every matrix of at least 65 536 values is held in two bytes a value, before and after the 32 tokens.
 - Each weight crosses the bus once, in the form it is held in. Smaller matrices and vectors are held in f32.
 
+Repeat on the pinned Provider (issue #637). Scheduled GPU run [52727101289](https://github.com/astorise/Magnetar/actions/runs/52727101289), created 2026-12-30 10:04 UTC, head `b31474fe`, one RTX 3060, with `providers/cuda` pinned at `cd17c3f1` in `repositories.lock`. The step `Test the real public checkpoint on Reference CPU and real CUDA` passed and printed: `291 weights: 1202.1 MiB held of 2403.9 MiB accounted, 0 not reported (0.0 MiB accounted); 1260477952 bytes uploaded at load, 624 for 32 tokens`. These figures equal the first-commit figures above (run 51750784736). The checkpoint is still BF16 only, so the F16 case (task 2.4) stays open.
+
 ### Packed and half-held weights through a real Provider path (issue #579, box 5)
 
 Checked by reading source at the pins in `repositories.lock`: astorise/Magnetar-provider-CPU `d104e15a`, astorise/Magnetar-provider-CUDA `b00dbe33`. Nothing was run, and no GPU is present in the checking environment.

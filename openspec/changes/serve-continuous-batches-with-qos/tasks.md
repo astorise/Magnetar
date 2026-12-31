@@ -1,8 +1,8 @@
 ## 1. Scope and compatibility
 
-- [x] 1.1 Reconcile E01, E02, E05, E06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+- [ ] 1.1 Reconcile E01, E02, E05, E06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
 ## 2. E01 Production continuous batching loop
 
@@ -111,8 +111,9 @@ What it is not: the sessions of one step run one after the other on the Device. 
 
 Evidence, on the Reference CPU with the registered Qwen fixture (`session_steps/tests/arrivals_tests.rs`): every answer equals `generate_streaming`'s for the same request, events, text and result included, and only names and durations are left out of the comparison. The tests cover sessions that arrive and leave, each carried setting, a long prompt beside a session that decodes, models that do not split prompts, cancellation while running and while waiting, a failing session, a request refused at once, the priority of an interactive session, a budget spent waiting, a scheduler that cannot go on, memory that holds one session at a time, a Device that refuses a store or fills up within a Kernel of the prefill, recorded steps that survive the other sessions, and what stays allocated after the sessions, ended or failed. The scheduler's part is in `serving_loop/tests.rs`. Mutation checks: 18 deliberate faults in the scheduler, the executor and the entry, 6 in the resources of a session's own and 11 in the handling of a full Device, are each caught by at least one of these tests.
 
-Ticked: 1.1 and 1.3, on the profile recorded in `design.md`. Not ticked:
-
+Not ticked:
+- 1.1: `design.md` records the initial profile (Reference CPU, f32, one Device, the registered Qwen Component) and maps the four actions to existing contracts. That is prose. The code side tested is the refusal of speculation and adapter sets outside the profile (`a_request_that_cannot_be_served_is_refused_at_once`, `session_steps/tests/arrivals_tests.rs`, which fails when the speculation refusal in `unserved_setting` is removed). No test ties the reconciliation or the profile itself to behaviour.
+- 1.3: `design.md` states that no WIT change is needed. No test fails if a WIT change is needed or made, so the claim has no test behind it.
 - 1.2: `B07` (`qualify-fusion-and-optimized-attention`), which E02 depends on, has not passed its exit gates.
 - 2.1: no host calls `serve` yet. The service still answers one request of a model after the other.
 - 5.1: the chunk and aging numbers are still to be confirmed by a campaign, and the profiles' policies now apply to a session's priority only: the chunk is the policy's, one for all the sessions served together.
