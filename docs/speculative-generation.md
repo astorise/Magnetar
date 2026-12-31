@@ -19,7 +19,7 @@ let parameters = GenerationParameters::default().with_speculation(SpeculationSet
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_draft_tokens` | 4 | Most tokens guessed for one pass, up to 7. |
-| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same words earlier in the prompt or the answer. |
+| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same 3 tokens earlier in the prompt or the answer. Nothing is guessed when the last 3 tokens are new. |
 | `min_acceptance_rate` | 0.25 | Below this share of right guesses over 8 passes, the request stops guessing. |
 
 `MAGNETAR_DISABLE_SPECULATION=1` turns it off for the whole process, whatever
@@ -43,47 +43,59 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
-A request that speculates always has its tokens selected by the host. Without
-speculation, a Provider may select them on its Device: both then apply the same
-rules, but this was compared only with a test Provider that selects on the
-Reference CPU, never on a real Device.
+The host selects the tokens of a pass that checks guesses. Without speculation,
+and at a step without a guess, a Provider may select them on its Device: both then
+apply the same rules. A test Provider that selects on the Reference CPU is what
+checks that in every run of the tests. On a real Device, the requests below were
+compared once
+(`openspec/changes/verify-speculative-and-mtp-generation/tasks.md`).
 
 The guarantee was checked on the Reference CPU, and on the optimized CPU Provider
-with the requests below. No GPU has been compared yet.
+with the requests below.
 
 ## What it gains
 
-`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, on a hosted runner
-of GitHub with 4 CPUs (AMD EPYC 9V74), answers of 150 tokens. Tokens per second
-after the first one: median and range of 5 runs. Sampling is at temperature 0.7,
+`Qwen2.5-0.5B-Instruct` in f32, answers of 150 tokens. Tokens per second after
+the first one: median and range of 5 runs. Sampling is at temperature 0.7,
 `top_p` 0.9 and seed 1.
+
+On the optimized CPU Provider, on a hosted runner of GitHub with 4 CPUs (Intel
+Xeon Platinum 8370C):
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 29.8 (28.2–30.2) | 52.4 (50.2–53.3) | 53.4 (50.8–54.4) |
-| | sampled | 28.3 (27.5–28.6) | 49.4 (49.0–50.6) | 50.5 (49.2–51.6) |
-| Turn a list into JSON | greedy | 29.5 (28.6–29.7) | 28.7 (28.5–29.0) | 28.8 (27.9–29.0) |
-| | sampled | 28.2 (26.2–28.2) | 27.2 (26.0–27.8) | 27.2 (26.4–28.0) |
-| Write a story | greedy | 29.6 (28.3–29.9) | 28.6 (26.9–29.0) | 28.2 (27.8–29.0) |
-| | sampled | 28.0 (27.2–28.7) | 27.5 (27.1–27.8) | 27.0 (26.4–27.5) |
+| Rewrite a Python class | greedy | 27.2 (26.3–27.6) | 56.7 (55.7–57.3) | 52.5 (51.4–53.1) |
+| | sampled | 26.8 (26.3–26.9) | 54.2 (50.1–54.6) | 50.8 (50.0–51.1) |
+| Turn a list into JSON | greedy | 27.7 (27.5–28.1) | 33.3 (31.4–33.7) | 30.5 (30.2–30.7) |
+| | sampled | 26.4 (26.3–27.1) | 31.8 (31.1–32.3) | 29.3 (28.9–29.6) |
+| Write a story | greedy | 28.3 (28.0–29.0) | 28.2 (27.7–28.9) | 28.2 (27.6–29.3) |
+| | sampled | 27.1 (26.8–27.2) | 27.2 (26.6–27.3) | 26.8 (26.0–27.1) |
 
 Every run gave exactly the tokens of the run without speculation: 90 runs, for
 the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
 The requests and the timing are the test `real_checkpoint_speculation` of
-`integration-tests/production-loading`. The figures are those of the job
-[sampled requests speculate](https://github.com/astorise/Magnetar/actions/runs/52841951763/job/163577581357),
-which builds commit `58bbd24b` of this repository.
+`integration-tests/production-loading`. The figures and the counts of guesses are
+those of
+[run 52923534998](https://github.com/astorise/Magnetar/actions/runs/52923534998),
+which builds commit `1a781eaf` of this repository.
 
-- **Text copied from the prompt gains.** Of 137 tokens guessed for the class, 108
-  were right.
-- **Other text loses a little**, 2 to 5 %. Its few guesses are nearly all wrong.
-  A step without a guess costs what it costs without speculation.
-- **The JSON stops guessing too soon.** Its first guesses, taken from the prompt,
-  are mostly wrong (3 right of 13). The request then stops for good, before its
-  own structure starts to repeat.
+- **Text copied from the prompt gains.** With up to 4 guesses, 107 of the 132
+  tokens guessed for the class were right.
+- **Text that repeats nothing gains nothing.** The story made between 4 and 23
+  guesses in 150 tokens, and its speed stays within the ranges. A step without a
+  guess is an ordinary step.
+- **The JSON is in between.** 43 of its 95 guesses were right with up to 4
+  guesses. That gains 20 %.
+- **A longer pass costs more.** A pass that checks 1, 2, 4 or 7 guesses takes
+  45.5, 51.5, 70.0 or 114.5 ms there, and a step without a guess 37.1 ms. Here 7
+  guesses gain less than 4.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
-These figures are for one CPU. A GPU has not been measured yet.
+The first two passes of each length are slower: the first runs operator by
+operator, the second is recorded, and the next ones replay the recording.
+
+No figure is given for a GPU. The CUDA Provider pinned by this repository does
+not replay these passes at a later position, and runs them operator by operator.
 
 ## What it does not serve
 

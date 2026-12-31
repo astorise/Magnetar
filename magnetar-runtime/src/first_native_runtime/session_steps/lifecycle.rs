@@ -191,7 +191,7 @@ impl ProductionLoadedModel {
     /// like the generation loop's steps. The step is kept until its token
     /// commits. With `selecting`, the engine may return the Device's selection
     /// instead of the logits.
-    fn run_whole_step<'s>(
+    pub(super) fn run_whole_step<'s>(
         &mut self,
         session: &'s mut FirstNativeStepSession,
         selecting: Option<&SamplingRequest>,

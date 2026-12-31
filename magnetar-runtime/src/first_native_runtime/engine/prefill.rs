@@ -93,6 +93,7 @@ impl E2eRuntimeModelExecutionEngine {
                             ),
                         ],
                         input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                        resident: BTreeMap::new(),
                         kv_history: None,
                         position: 0,
                         resource_namespace: Some(&namespace),
