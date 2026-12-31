@@ -49,16 +49,12 @@ fn scripted_all_accepted_and_all_rejected_verify_steps_match_generation() {
                 max_draft_tokens: k,
                 ..SpeculationSettings::default()
             };
-            let mut speculative = SpeculativeSession::new(
-                &tokens,
-                settings,
-                &GenerationParameters::greedy(),
-                max_new,
-                Vec::new(),
-            )
-            .expect("speculation starts");
+            let mut selector =
+                RequestSelector::new(&step, SamplingPolicy::default()).expect("selector");
+            let mut speculative = SpeculativeSession::new(&tokens, settings, max_new, Vec::new())
+                .expect("speculation starts");
             {
-                let mut target = ProductionVerifyTarget::new(&mut model, &mut step);
+                let mut target = ProductionVerifyTarget::new(&mut model, &mut step, &mut selector);
                 speculative.prefill(&mut target).expect("prefill");
             }
             let mut previous_extend = None;
@@ -71,7 +67,8 @@ fn scripted_all_accepted_and_all_rejected_verify_steps_match_generation() {
                     Drafts::AllRejected => vec![wrong(expected[generated]); want],
                 };
                 let report = {
-                    let mut target = ProductionVerifyTarget::new(&mut model, &mut step);
+                    let mut target =
+                        ProductionVerifyTarget::new(&mut model, &mut step, &mut selector);
                     speculative
                         .step_with_drafts(&mut target, proposed)
                         .expect("verification step")

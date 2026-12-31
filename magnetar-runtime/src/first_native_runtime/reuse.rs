@@ -3,10 +3,12 @@
 //!
 //! A request whose parameters enable a prefix sharing scope or speculation runs
 //! through the per-session step API (`session_steps`) instead of the plain
-//! generation loop. The step path implements plain greedy selection only. Its
-//! tokens equal the loop's tokens for the same request: the step API and
-//! speculative verification are exact under greedy selection, and their
-//! identity is covered by `session_steps/tests.rs` and `reuse/tests.rs`.
+//! generation loop. It selects every token of a request through one
+//! `StepSelector`, so its tokens equal the loop's tokens for the same request
+//! and seed, greedy or sampled, with the request's logits processors, token
+//! lists and penalties. That identity is covered by `session_steps/tests.rs`
+//! and `reuse/tests.rs`. An output constraint, stop tokens or sequences and a
+//! request-level KV precision are refused.
 //!
 //! Prefix reuse is explicit. A caller registers a prefix (`register_prefix`),
 //! which keeps a committed step session over those tokens alive. Each
@@ -16,11 +18,12 @@
 //! request reuses it only when its prompt starts with those tokens and the
 //! fingerprint, taken under the request's own compatibility, is equal. Any other
 //! pairing is a safe miss and prefills the whole prompt. Speculation verifies
-//! n-gram drafts with the target's own greedy choices, so it never changes the
-//! tokens.
+//! n-gram drafts with the target's own selections, so it never changes the
+//! tokens (`speculative_generation`).
 
 use super::session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
+    RequestSelector,
 };
 use super::text_deltas::TextDeltas;
 use super::*;
@@ -90,25 +93,10 @@ pub(crate) fn sharing_key(scope: &str, adapter_set: Option<&AdapterSetId>) -> St
     format!("{}:{scope}|{}", scope.len(), adapter.as_str())
 }
 
-/// Why the step path cannot serve `parameters` exactly, if it cannot. Each
+/// Why the step path cannot serve `parameters` exactly, if it cannot. The
 /// reason names a setting the step path does not implement; the request is
 /// refused rather than run with different tokens.
 fn step_path_refusal(parameters: &GenerationParameters) -> Option<&'static str> {
-    if !(parameters.greedy || !parameters.sampling_enabled) {
-        return Some("prefix reuse and speculation require greedy selection");
-    }
-    if !parameters.logits_processors.is_empty()
-        || !parameters.banned_token_ids.is_empty()
-        || parameters.allowed_token_ids.is_some()
-        || parameters.repetition_penalty.is_some()
-        || parameters.frequency_penalty.is_some()
-        || parameters.presence_penalty.is_some()
-    {
-        return Some(
-            "the step path implements plain greedy selection only; logits processors, \
-             token filters and penalties are not supported with prefix reuse or speculation",
-        );
-    }
     if parameters.kv_precisions.is_some() {
         return Some(
             "a request-level KV precision is not carried by step sessions; \
@@ -155,19 +143,19 @@ struct PrefilledTarget<'a> {
 }
 
 impl VerifyTarget for PrefilledTarget<'_> {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
         if prompt != self.prompt.as_slice() {
             return Err("the speculative prefill differs from the step session's prompt".into());
         }
         Ok(self.first)
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
     ) -> Result<Vec<TokenId>, String> {
-        self.inner.verify_greedy(committed_rows, tokens)
+        self.inner.verify(committed_rows, tokens)
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
@@ -279,7 +267,8 @@ impl ProductionLoadedModel {
             }
         };
         // Prefilled and its first token committed: the shape a prefix must
-        // have to serve a boundary (`prefix_miss_reason`).
+        // have to serve a boundary (`prefix_miss_reason`). No request reads
+        // that token: it comes after the prefix's rows.
         let prefilled = self.step_prefill(&mut session).and_then(|logits| {
             let token = session.select_token(logits)?;
             self.step_commit(&mut session, token)
@@ -619,18 +608,26 @@ impl ProductionLoadedModel {
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
         sharing: Option<PrefixSharing<'_>>,
     ) -> Result<StepGeneration, InferenceApiError> {
+        let mut selector = RequestSelector::new(session, self.sampling_policy.clone())?;
         let prefilled = self.reuse_registered_prefix(session, prompt, sharing)?;
         let logits = match prefilled {
             Some(logits) => logits,
             None => self.step_prefill(session)?,
         };
-        let first = session.select_token(logits)?;
+        let first = selector.select(session.committed_tokens(), logits)?;
         self.step_commit(session, first)?;
 
         let speculate = speculation.enabled;
         if speculate && !self.graph_cache.supports_extend_graph() {
-            let mut generation =
-                self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)?;
+            let mut generation = self.run_plain(
+                session,
+                &mut selector,
+                max_new_tokens,
+                eos,
+                first,
+                should_cancel,
+                on_token,
+            )?;
             generation.speculation_unsupported = Some(GenerationDiagnostic {
                 kind: GenerationDiagnosticKind::SpeculationUnsupported,
                 message: "the Model Instance's Component lacks build-extend-graph; generation continued target-only".into(),
@@ -647,8 +644,15 @@ impl ProductionLoadedModel {
         // no drafts, and an explicit diagnostic rather than silently ignoring
         // the request's speculation opt-in.
         if speculate && self.kv_stores_quantized() {
-            let mut generation =
-                self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)?;
+            let mut generation = self.run_plain(
+                session,
+                &mut selector,
+                max_new_tokens,
+                eos,
+                first,
+                should_cancel,
+                on_token,
+            )?;
             generation.speculation_unsupported = Some(GenerationDiagnostic {
                 kind: GenerationDiagnosticKind::SpeculationUnsupported,
                 message: "speculative verification requires f32 KV stores; generation continued target-only".into(),
@@ -658,6 +662,7 @@ impl ProductionLoadedModel {
         if speculate {
             return self.run_speculative(
                 session,
+                &mut selector,
                 prompt,
                 max_new_tokens,
                 speculation,
@@ -668,13 +673,23 @@ impl ProductionLoadedModel {
                 on_token,
             );
         }
-        self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)
+        self.run_plain(
+            session,
+            &mut selector,
+            max_new_tokens,
+            eos,
+            first,
+            should_cancel,
+            on_token,
+        )
     }
 
     /// Target-only decode: one step per token.
+    #[allow(clippy::too_many_arguments)]
     fn run_plain(
         &mut self,
         session: &mut FirstNativeStepSession,
+        selector: &mut RequestSelector,
         max_new_tokens: usize,
         eos: EosStop<'_>,
         first: TokenId,
@@ -693,7 +708,7 @@ impl ProductionLoadedModel {
                 break FinishReason::Cancelled;
             }
             let logits = self.step_decode(session)?;
-            token = session.select_token(logits)?;
+            token = selector.select(session.committed_tokens(), logits)?;
             self.step_commit(session, token)?;
         };
         Ok(StepGeneration {
@@ -705,7 +720,7 @@ impl ProductionLoadedModel {
     }
 
     /// Speculative decode: each verification pass checks up to `k` drafts
-    /// against the target's greedy choices, and emits the accepted prefix plus
+    /// against the target's selections, and emits the accepted prefix plus
     /// the target's correction. `k` comes from a [`SpeculationController`]: it
     /// adapts within the bound and falls back to target-only steps for the rest
     /// of the request when acceptance is low.
@@ -713,6 +728,7 @@ impl ProductionLoadedModel {
     fn run_speculative(
         &mut self,
         session: &mut FirstNativeStepSession,
+        selector: &mut RequestSelector,
         prompt: &[TokenId],
         max_new_tokens: usize,
         speculation: &SpeculationSettings,
@@ -722,27 +738,21 @@ impl ProductionLoadedModel {
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
     ) -> Result<StepGeneration, InferenceApiError> {
-        let greedy = GenerationParameters::greedy();
         // The session applies no stop condition of its own: it emits every
         // verified token, and the stop tokens are applied below to the tokens
         // actually delivered. A verified batch can run past an EOS or a
         // cancellation, and those tokens are then neither returned nor counted.
-        let mut spec = SpeculativeSession::new(
-            prompt,
-            speculation.clone(),
-            &greedy,
-            max_new_tokens,
-            Vec::new(),
-        )
-        .map_err(speculation_failed)?;
+        let mut spec =
+            SpeculativeSession::new(prompt, speculation.clone(), max_new_tokens, Vec::new())
+                .map_err(speculation_failed)?;
         let mut target = PrefilledTarget {
-            inner: ProductionVerifyTarget::new(self, session),
+            inner: ProductionVerifyTarget::new(self, session, selector),
             prompt: prompt.to_vec(),
             first,
         };
         spec.prefill(&mut target).map_err(speculation_failed)?;
         let mut controller =
-            SpeculationController::for_request(speculation, &greedy).map_err(control_failed)?;
+            SpeculationController::for_request(speculation).map_err(control_failed)?;
         let mut history = prompt.to_vec();
         let mut delivered: Vec<TokenId> = Vec::new();
         let mut stopped: Option<FinishReason> = None;

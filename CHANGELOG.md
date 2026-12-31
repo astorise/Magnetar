@@ -31,6 +31,15 @@
 
 ### Changed
 
+- Breaking: requests that sample can speculate, so the speculation API no
+  longer speaks of greedy selection. `VerifyTarget::prefill_greedy` and
+  `verify_greedy` are now `prefill` and `verify`, `accept_greedy` and
+  `GreedyAcceptance` are now `accept_selected` and `DraftAcceptance`, and
+  `SpeculativeSession::new`, `SpeculationController::for_request` and
+  `SpeculationSettings::applies_to` no longer take the generation parameters.
+  Migration: use the new names, drop that argument, and have `verify` stop at
+  the first selection that differs from its draft.
+
 - Breaking: `serving_loop::StepOutcome` has a new variant, `Defer`: a prefill
   the executor could not run for lack of memory while other sessions hold some
   goes back to waiting. The enum has no `#[non_exhaustive]`, so a host that

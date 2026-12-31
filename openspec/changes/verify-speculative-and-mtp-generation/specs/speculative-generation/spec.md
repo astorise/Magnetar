@@ -2,13 +2,19 @@
 
 ### Requirement: Exact verification of draft tokens
 
-When speculation is enabled for a request, the Runtime SHALL verify draft tokens by running the target model once over the last committed token and up to `k` draft tokens, SHALL accept the longest prefix of drafts the target's own selection agrees with, and SHALL append the target's selection at the first disagreement (or after the last accepted draft). Under greedy selection the generated tokens SHALL be identical to target-only generation. Under stochastic sampling the Runtime SHALL use rejection sampling that preserves the target's output distribution, or SHALL NOT speculate.
+When speculation is enabled for a request, the Runtime SHALL verify draft tokens by running the target model once over the last committed token and up to `k` draft tokens, SHALL accept the longest prefix of drafts the target's own selection agrees with, and SHALL append the target's selection at the first disagreement (or after the last accepted draft). Under greedy selection the generated tokens SHALL be identical to target-only generation. Under stochastic sampling the Runtime SHALL use rejection sampling that preserves the target's output distribution, or SHALL NOT speculate. For drafts that do not depend on the request's random stream, it SHALL select from the verified rows in order with the request's own selector, SHALL stop at the first selection that differs from its draft, and SHALL NOT draw from a later row, so that a sampled request gets the tokens of target-only generation under the same seed.
 
 #### Scenario: Greedy speculation matches target-only output
 
 - **GIVEN** a request with greedy selection and speculation enabled
 - **WHEN** it generates the same number of tokens as a target-only run of the same prompt
 - **THEN** the two token sequences are identical, whatever drafts were proposed or accepted
+
+#### Scenario: Sampled speculation matches target-only output
+
+- **GIVEN** a request that samples with a seed, with or without penalties, token lists and processors, and speculation enabled
+- **WHEN** some of its drafts are accepted and others are rejected
+- **THEN** its tokens are identical to those of a target-only run with the same seed, and the random stream has advanced once per generated token
 
 #### Scenario: All drafts rejected
 

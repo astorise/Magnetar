@@ -253,17 +253,12 @@ fn speculative_tokens(
         max_draft_tokens: k,
         ..SpeculationSettings::default()
     };
-    let session = SpeculativeSession::new(
-        tokens,
-        settings,
-        &GenerationParameters::greedy(),
-        max_new,
-        Vec::new(),
-    )
-    .expect("speculation starts");
+    let mut selector = RequestSelector::new(&step, SamplingPolicy::default()).expect("selector");
+    let session =
+        SpeculativeSession::new(tokens, settings, max_new, Vec::new()).expect("speculation starts");
     let drafter = NgramDraftSource::new(3).expect("n-gram source");
     let output = {
-        let mut target = ProductionVerifyTarget::new(&mut *model, &mut step);
+        let mut target = ProductionVerifyTarget::new(&mut *model, &mut step, &mut selector);
         session
             .run(&mut target, &drafter)
             .expect("speculative generation")

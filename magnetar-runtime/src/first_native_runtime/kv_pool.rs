@@ -437,6 +437,12 @@ impl KvStorePool {
 
     /// Asks for `precisions` (`turboquant-kv-history`) instead of what the
     /// environment names. Takes effect before the first resolution.
+    /// Changes the bound: with 0, every request keeps stores of its own.
+    #[cfg(test)]
+    pub(crate) fn set_max_bytes(&self, max_bytes: u64) {
+        self.0.lock().unwrap().max_bytes = max_bytes;
+    }
+
     pub(crate) fn request_precisions(&self, precisions: KvPrecisions) {
         let mut state = self.0.lock().unwrap();
         state.requested_precisions = Ok(precisions);

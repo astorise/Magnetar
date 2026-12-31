@@ -12,7 +12,7 @@ use crate::speculation_control::SpeculationController;
 use crate::speculative_generation::{
     NgramDraftSource, SpeculationSettings, SpeculationStats, SpeculativeSession, VerifyTarget,
 };
-use crate::{GenerationParameters, ModelDigest, TokenId, TokenizerFamily};
+use crate::{ModelDigest, TokenId, TokenizerFamily};
 use crate::{TokenIdRange, TokenizerArtifactId, TokenizerId, TokenizerMetadata, TokenizerRevision};
 
 const VOCAB: u32 = 32;
@@ -119,12 +119,12 @@ impl ToyTarget {
 }
 
 impl VerifyTarget for ToyTarget {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
         self.committed = prompt.to_vec();
         Ok((self.next)(&self.committed))
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
@@ -139,7 +139,7 @@ impl VerifyTarget for ToyTarget {
             selections.push((self.next)(&sequence));
         }
         self.last_input = tokens.to_vec();
-        Ok(selections)
+        Ok(crate::speculative_generation::tests::until_first_difference(tokens, selections))
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], _next: TokenId) -> Result<(), String> {
@@ -170,14 +170,6 @@ fn draft_source(
     .unwrap()
 }
 
-fn greedy() -> GenerationParameters {
-    GenerationParameters {
-        greedy: true,
-        sampling_enabled: false,
-        ..GenerationParameters::default()
-    }
-}
-
 /// Runs one greedy request through `SpeculativeSession`, with drafts from
 /// `source` sized by `controller`.
 fn speculative_run<S: DraftSource>(
@@ -193,8 +185,7 @@ fn speculative_run<S: DraftSource>(
         max_draft_tokens: 4,
         ..SpeculationSettings::default()
     };
-    let mut session =
-        SpeculativeSession::new(prompt, settings, &greedy(), max_new, vec![]).unwrap();
+    let mut session = SpeculativeSession::new(prompt, settings, max_new, vec![]).unwrap();
     session.prefill(&mut target).unwrap();
     let mut history = prompt.to_vec();
     history.extend_from_slice(session.generated());

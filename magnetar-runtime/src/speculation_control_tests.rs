@@ -1,19 +1,10 @@
 //! Deterministic unit tests for `speculation_control`. No model is run.
 
-use crate::GenerationParameters;
 use crate::speculation_control::{
     AcceptanceWindow, DraftLengthLadder, FallbackReason, SpeculationControlError,
     SpeculationController, SpeculationPhase,
 };
 use crate::speculative_generation::{MAX_SPECULATIVE_DRAFT_TOKENS, SpeculationSettings};
-
-fn greedy() -> GenerationParameters {
-    GenerationParameters {
-        greedy: true,
-        sampling_enabled: false,
-        ..GenerationParameters::default()
-    }
-}
 
 fn enabled(max_draft_tokens: usize) -> SpeculationSettings {
     SpeculationSettings {
@@ -205,7 +196,7 @@ fn controller_refuses_inconsistent_steps_and_bad_thresholds() {
 #[test]
 fn request_under_disabled_settings_starts_target_only() {
     let settings = SpeculationSettings::default();
-    let controller = SpeculationController::for_request(&settings, &greedy()).unwrap();
+    let controller = SpeculationController::for_request(&settings).unwrap();
     assert_eq!(
         controller.phase(),
         SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating)
@@ -214,22 +205,8 @@ fn request_under_disabled_settings_starts_target_only() {
 }
 
 #[test]
-fn stochastic_request_starts_target_only_even_when_enabled() {
-    let parameters = GenerationParameters {
-        greedy: false,
-        sampling_enabled: true,
-        ..GenerationParameters::default()
-    };
-    let controller = SpeculationController::for_request(&enabled(4), &parameters).unwrap();
-    assert_eq!(
-        controller.phase(),
-        SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating)
-    );
-}
-
-#[test]
-fn greedy_request_with_enabled_settings_speculates_at_the_bound() {
-    let controller = SpeculationController::for_request(&enabled(3), &greedy()).unwrap();
+fn a_request_with_enabled_settings_speculates_at_the_bound() {
+    let controller = SpeculationController::for_request(&enabled(3)).unwrap();
     assert_eq!(controller.phase(), SpeculationPhase::Speculating);
     assert_eq!(controller.draft_length(), 3);
     assert_eq!(controller.window().len(), 0);
@@ -243,7 +220,7 @@ fn invalid_enabled_settings_are_refused_before_any_controller_exists() {
         ..SpeculationSettings::default()
     };
     assert!(matches!(
-        SpeculationController::for_request(&settings, &greedy()),
+        SpeculationController::for_request(&settings),
         Err(SpeculationControlError::Settings(_))
     ));
 }
@@ -257,7 +234,7 @@ fn disabled_settings_with_unused_values_still_build_a_target_only_controller() {
         ..SpeculationSettings::default()
     };
     assert!(settings.validate().is_ok());
-    let controller = SpeculationController::for_request(&settings, &greedy()).unwrap();
+    let controller = SpeculationController::for_request(&settings).unwrap();
     assert_eq!(
         controller.phase(),
         SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating)
