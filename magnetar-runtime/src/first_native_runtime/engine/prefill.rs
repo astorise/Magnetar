@@ -75,6 +75,12 @@ impl E2eRuntimeModelExecutionEngine {
                 keeps_intermediates = true;
             }
             (Some(key), Some(RecordingStage::Capture)) => {
+                let own = recorded_prefill_namespace(key.2, graph_length);
+                let [ids, row] = [&ids_edge, &row_edge].map(|edge| {
+                    let input = TensorResourceId::new(format!("{own}.{edge}"));
+                    (self.step_replay).keep_input_with_set(key.2, input.clone());
+                    input
+                });
                 let captured = self.capture_step(
                     runtime,
                     StepToCapture {
@@ -82,18 +88,10 @@ impl E2eRuntimeModelExecutionEngine {
                         graph: &graphs.prefill,
                         memo: &graphs.prefill_memo,
                         inputs: vec![
-                            (
-                                ids_edge.clone(),
-                                TensorResourceId::new(format!("{namespace}.{ids_edge}")),
-                                ids_tensor.clone(),
-                            ),
-                            (
-                                row_edge.clone(),
-                                TensorResourceId::new(format!("{namespace}.{row_edge}")),
-                                row_tensor.clone(),
-                            ),
+                            (ids_edge.clone(), ids, ids_tensor.clone()),
+                            (row_edge.clone(), row, row_tensor.clone()),
                         ],
-                        input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                        input_owner: MemoryAllocationOwner::Session(own),
                         resident: BTreeMap::new(),
                         kv_history: None,
                         position: 0,

@@ -31,7 +31,8 @@ impl E2eRuntimeModelExecutionEngine {
                 .filter(|residency| residency.tensor.as_str().starts_with(&prefix))
                 .map(|residency| residency.tensor.clone())
                 .collect();
-            for resource in &namespaced {
+            let inputs = self.step_replay.take_set_inputs(set.id);
+            for resource in namespaced.iter().chain(&inputs) {
                 release_pending_kv_resource(runtime, &provider, resource);
             }
             // A layer that reuses an earlier layer's K/V has no store.
