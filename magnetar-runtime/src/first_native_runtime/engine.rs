@@ -11,6 +11,7 @@ mod kv_precision;
 mod pooled_kv;
 mod prefill;
 mod rows;
+mod shared_passes;
 mod step_replay;
 
 pub(super) use self::capabilities::*;
@@ -18,6 +19,7 @@ pub use self::graph_cache::GraphRewriteStats;
 pub(crate) use self::graph_cache::*;
 pub use self::kv_commit::*;
 pub(super) use self::rows::*;
+pub(super) use self::shared_passes::*;
 pub use self::step_replay::*;
 
 #[derive(Clone)]
@@ -733,6 +735,7 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
                 provider_binding.unwrap_or_else(|| default_host_provider_binding(runtime));
             if let Ok(provider) = resolve_kernel_execution_provider(runtime, &provider_binding) {
                 release_step_edge_resources(runtime, &provider, &cache);
+                self.release_ended_shared_passes(runtime, &provider);
             }
         }
         let Some(committed) = committed else {

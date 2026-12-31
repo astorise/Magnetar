@@ -16,6 +16,7 @@ mod offload_tests;
 mod revocation_tests;
 mod serving_tests;
 mod shared_graph_tests;
+mod shared_replay_tests;
 mod steps_tests;
 mod together_tests;
 mod verify_tests;

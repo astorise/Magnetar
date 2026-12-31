@@ -675,7 +675,7 @@ fn a_session_without_memory_waits_for_another_to_end() {
 }
 
 /// A model on a Provider that zeroes KV stores on its Device.
-fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+pub(super) fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
     let executor = Arc::new(ReplayingExecutor::new());
     (model_on_the_device_of(&executor), executor)
 }

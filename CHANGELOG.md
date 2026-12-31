@@ -16,6 +16,9 @@
   `GenerationResult` has public fields and no `#[non_exhaustive]`, so code that
   builds one field by field no longer compiles. Migration: build it with
   `GenerationResult::new` and `with_session`, or set `session` in the literal.
+- `ProductionLoadedModel::sessions_per_decode_pass` gives the number of
+  sessions that one decode pass serves on a loaded model, or the reason why
+  each of them decodes alone.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
